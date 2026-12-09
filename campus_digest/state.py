@@ -1,0 +1,586 @@
+from contextlib import closing, contextmanager
+from dataclasses import asdict
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import sqlite3
+
+from .types import Item
+from .delivery import URL_TOKEN_PATTERN, _map_items_to_chunks
+
+
+@contextmanager
+def run_lock(directory: Path):
+    directory.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(directory / "run-lock.sqlite", timeout=0)) as lock:
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                yield False
+                return
+            raise
+        yield True
+
+
+def enqueue_slot(directory: Path, digest_id: str, slot: str, now: datetime):
+    """在争抢运行锁前将班次写入持久待办队列，防止休眠补跑双班冲突时丢班。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(directory / "digest.sqlite", timeout=5)) as db:
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS slot_queue (
+                digest_id TEXT PRIMARY KEY,
+                slot TEXT NOT NULL,
+                enqueued_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+            )"""
+        )
+        with db:
+            db.execute(
+                """INSERT INTO slot_queue(digest_id, slot, enqueued_at, status)
+                   VALUES (?, ?, ?, 'pending')
+                   ON CONFLICT(digest_id) DO UPDATE SET status='pending', enqueued_at=excluded.enqueued_at
+                   WHERE slot_queue.status != 'done'""",
+                (digest_id, slot, now.isoformat()),
+            )
+
+
+def is_slot_done(directory: Path, digest_id: str) -> bool:
+    db_path = directory / "digest.sqlite"
+    if not db_path.is_file():
+        return False
+    with closing(sqlite3.connect(db_path, timeout=5)) as db:
+        try:
+            row = db.execute("SELECT status FROM slot_queue WHERE digest_id=?", (digest_id,)).fetchone()
+            return bool(row and row[0] == "done")
+        except sqlite3.OperationalError:
+            return False
+
+
+class State:
+    def __init__(self, directory: Path):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(directory / "digest.sqlite", timeout=5)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS source_runs (
+                id INTEGER PRIMARY KEY,
+                source_id TEXT NOT NULL, attempted_at TEXT NOT NULL,
+                status TEXT NOT NULL, detail TEXT NOT NULL, count INTEGER NOT NULL,
+                requested_since TEXT,
+                auto_new_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS source_runs_source ON source_runs(source_id, id);
+            CREATE TABLE IF NOT EXISTS page_checkpoints (
+                source_id TEXT PRIMARY KEY, next_url TEXT NOT NULL, since TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS detail_checks (
+                source_id TEXT NOT NULL, url TEXT NOT NULL, attempted_at TEXT NOT NULL,
+                checked_at TEXT, needs_retry INTEGER NOT NULL, PRIMARY KEY(source_id, url)
+            );
+            CREATE TABLE IF NOT EXISTS manual_only_items (
+                source_id TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(source_id, url)
+            );
+            CREATE TABLE IF NOT EXISTS items (
+                source_id TEXT NOT NULL, url TEXT NOT NULL, version TEXT NOT NULL,
+                article TEXT NOT NULL, PRIMARY KEY (source_id, url)
+            );
+            CREATE TABLE IF NOT EXISTS digests (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, markdown TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS outbox (
+                digest_id TEXT PRIMARY KEY REFERENCES digests(id),
+                status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS digest_items (
+                digest_id TEXT REFERENCES digests(id),
+                source_id TEXT NOT NULL, url TEXT NOT NULL, version TEXT NOT NULL,
+                PRIMARY KEY (digest_id, source_id, url)
+            );
+            CREATE TABLE IF NOT EXISTS outbox_chunks (
+                digest_id TEXT NOT NULL REFERENCES digests(id),
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                detail TEXT NOT NULL DEFAULT '',
+                item_keys TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (digest_id, chunk_index)
+            );
+            CREATE TABLE IF NOT EXISTS slot_queue (
+                digest_id TEXT PRIMARY KEY,
+                slot TEXT NOT NULL,
+                enqueued_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+            );
+            CREATE TABLE IF NOT EXISTS seen_meta (
+                kind TEXT NOT NULL,
+                item_key TEXT NOT NULL,
+                seen_at TEXT NOT NULL,
+                PRIMARY KEY (kind, item_key)
+            );
+            CREATE TABLE IF NOT EXISTS digest_meta (
+                digest_id TEXT PRIMARY KEY REFERENCES digests(id),
+                meta_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS poster_pending (
+                source_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                version TEXT NOT NULL,
+                marked_at TEXT NOT NULL,
+                PRIMARY KEY (source_id, url)
+            );
+            CREATE TABLE IF NOT EXISTS poster_receipts (
+                source_id TEXT NOT NULL, url TEXT NOT NULL, outbox_sequence INTEGER NOT NULL,
+                PRIMARY KEY (source_id, url)
+            );
+        """)
+        self._migrate()
+
+    def _migrate(self):
+        """平滑迁移旧库缺列，确保线上已有 digest.sqlite 无缝升级。"""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            sr_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(source_runs)")}
+            if "requested_since" not in sr_cols:
+                self.db.execute("ALTER TABLE source_runs ADD COLUMN requested_since TEXT")
+            if "auto_new_count" not in sr_cols:
+                self.db.execute("ALTER TABLE source_runs ADD COLUMN auto_new_count INTEGER NOT NULL DEFAULT 0")
+            oc_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(outbox_chunks)")}
+            if "item_keys" not in oc_cols:
+                self.db.execute("ALTER TABLE outbox_chunks ADD COLUMN item_keys TEXT NOT NULL DEFAULT '[]'")
+            if "item_keys" not in oc_cols or self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                for digest_id, markdown in self.db.execute(
+                    "SELECT id, markdown FROM digests WHERE id IN (SELECT digest_id FROM outbox_chunks)"
+                ):
+                    chunks = self.get_chunks(digest_id)
+                    mapping = _map_items_to_chunks(
+                        [r["content"] for r in chunks], self.digest_items_list(digest_id), legacy_markdown=markdown
+                    )
+                    self.db.executemany(
+                        "UPDATE outbox_chunks SET item_keys=? WHERE digest_id=? AND chunk_index=?",
+                        ((json.dumps(keys), digest_id, row["chunk_index"]) for row, keys in zip(chunks, mapping)),
+                    )
+                self.db.execute("PRAGMA user_version=1")
+            meta_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(digest_meta)")}
+            if "poster_json" not in meta_cols:
+                self.db.execute("ALTER TABLE digest_meta ADD COLUMN poster_json TEXT NOT NULL DEFAULT '{}'")
+            if "applied" not in meta_cols:
+                self.db.execute("ALTER TABLE digest_meta ADD COLUMN applied INTEGER NOT NULL DEFAULT 0")
+            for digest_id, in self.db.execute(
+                """SELECT m.digest_id FROM digest_meta m JOIN outbox o USING(digest_id)
+                   WHERE o.status='submitted' AND m.applied=0 ORDER BY o.rowid"""
+            ).fetchall():
+                self._apply_digest_meta(digest_id, datetime.now().astimezone())
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.db.close()
+
+    def get_cached_item(self, source_id: str, url: str) -> Item | None:
+        row = self.db.execute(
+            "SELECT article FROM items WHERE source_id=? AND url=?", (source_id, url)
+        ).fetchone()
+        return Item(**json.loads(row["article"])) if row else None
+
+    def pending_detail_items(self, source_id: str, exclude_urls: set[str] | None = None, limit: int = 3) -> list[Item]:
+        """先排除本轮已处理 URL，再按最早尝试优先取出可恢复的正文失败条目进行独立补抓。"""
+        exclude_urls = exclude_urls or set()
+        params: list = [source_id]
+        exclude_sql = ""
+        if exclude_urls:
+            placeholders = ",".join("?" for _ in exclude_urls)
+            exclude_sql = f" AND i.url NOT IN ({placeholders})"
+            params.extend(exclude_urls)
+        params.append(limit)
+        rows = self.db.execute(
+            f"""SELECT article FROM items i LEFT JOIN detail_checks c USING(source_id,url)
+                WHERE i.source_id=?
+                  AND (
+                      c.needs_retry = 1
+                      OR json_extract(article, '$.detail_status') LIKE '正文未核实%'
+                      OR json_extract(article, '$.detail_status') LIKE '正文区域未匹配%'
+                      OR json_extract(article, '$.detail_status') LIKE '正文受限%'
+                      OR EXISTS (SELECT 1 FROM json_each(article, '$.attachments') a
+                                 WHERE json_extract(a.value, '$.status') = '附件待核实')
+                  ){exclude_sql}
+                ORDER BY COALESCE(c.attempted_at, json_extract(article, '$.fetched_at')), i.url
+                LIMIT ?""",
+            params,
+        ).fetchall()
+        return [Item(**json.loads(r["article"])) for r in rows]
+
+    def page_checkpoint(self, source):
+        return self.db.execute("SELECT next_url, since FROM page_checkpoints WHERE source_id=?", (source,)).fetchone()
+
+    def detail_check(self, source, url):
+        return self.db.execute("SELECT attempted_at, checked_at, needs_retry FROM detail_checks WHERE source_id=? AND url=?",
+                               (source, url)).fetchone()
+
+    def record(self, source: str, now: datetime, status: str, detail: str,
+               items: list[Item], since: str | None = None, auto_urls: set[str] | None = None,
+               detail_results: dict[str, bool] | None = None, next_page: str | None = None):
+        auto_new = 0
+        with self.db:
+            if detail_results is not None:
+                if next_page:
+                    self.db.execute("INSERT OR REPLACE INTO page_checkpoints VALUES (?,?,?)", (source, next_page, since))
+                else:
+                    self.db.execute("DELETE FROM page_checkpoints WHERE source_id=?", (source,))
+                for url, success in detail_results.items():
+                    self.db.execute(
+                        """INSERT INTO detail_checks VALUES(?,?,?,?,?) ON CONFLICT(source_id,url)
+                           DO UPDATE SET attempted_at=excluded.attempted_at, needs_retry=excluded.needs_retry,
+                             checked_at=COALESCE(excluded.checked_at, detail_checks.checked_at)""",
+                        (source, url, now.isoformat(), now.isoformat() if success else None, int(not success)))
+            for item in items:
+                previous = self.db.execute(
+                    "SELECT * FROM items WHERE source_id=? AND url=?", (item.source_id, item.url)
+                ).fetchone()
+                is_auto = (auto_urls is None) or (item.url in auto_urls)
+                if is_auto:
+                    manual_only = (auto_urls is not None and self.db.execute(
+                        "DELETE FROM manual_only_items WHERE source_id=? AND url=?", (source, item.url)
+                    ).rowcount > 0)
+                    auto_new += int(previous is None or manual_only)
+                elif previous is None:
+                    self.db.execute("INSERT OR IGNORE INTO manual_only_items VALUES(?,?)", (source, item.url))
+                if previous:
+                    old = Item(**json.loads(previous["article"]))
+                    item.fetched_at = old.fetched_at
+                    item.published_at = item.published_at or old.published_at
+                    incomplete = auto_urls is not None or item.detail_status.startswith(
+                        ("正文未核实", "正文区域未匹配", "正文受限"))
+                    if (old.body_text or old.images) and not item.body_text and not item.images and incomplete:
+                        item.body_text = old.body_text
+                        item.attachments = old.attachments
+                        item.images = old.images
+                        item.detail_status += "，使用缓存正文"
+                    elif old.attachments and item.attachments:
+                        old_att_map = {a.get("url"): a for a in old.attachments if a.get("url")}
+                        for att in item.attachments:
+                            cached = old_att_map.get(att.get("url"))
+                            if cached and cached.get("text") and not att.get("text"):
+                                att["text"] = cached["text"]
+                                att["status"] = cached.get("status", "已提取部分文字")
+                    item.updated_at = old.updated_at if previous["version"] == item.hash else now.isoformat()
+                self.db.execute(
+                    "INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?)",
+                    (item.source_id, item.url, item.hash, json.dumps(asdict(item), ensure_ascii=False)),
+                )
+            self.db.execute(
+                """INSERT INTO source_runs(source_id, attempted_at, status, detail, count, requested_since, auto_new_count)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (source, now.isoformat(), status, detail, len(items), since, auto_new),
+            )
+
+    def last_success(self, source: str) -> datetime | None:
+        row = self.db.execute(
+            """SELECT attempted_at FROM source_runs
+               WHERE source_id=? AND status='ok' ORDER BY id DESC LIMIT 1""", (source,)
+        ).fetchone()
+        return datetime.fromisoformat(row[0]) if row else None
+
+    def latest_run(self, source: str):
+        return self.db.execute(
+            "SELECT * FROM source_runs WHERE source_id=? ORDER BY id DESC LIMIT 1", (source,)
+        ).fetchone()
+
+    def items(self) -> list[Item]:
+        return [Item(**json.loads(row[0])) for row in self.db.execute("SELECT article FROM items")]
+
+    def has_reported(self, item: Item, any_version: bool = False) -> bool:
+        """按条目实际所在段判断已报状态：整单已受理，或条目所属具体段为 submitted/uncertain 时视为已处理；
+        若条目仅落在从未发出的 pending 段，则不被错误排除。"""
+        rows = self.db.execute(
+            """SELECT d.digest_id, d.version, o.status AS outbox_status
+               FROM digest_items d JOIN outbox o ON d.digest_id=o.digest_id
+               WHERE d.source_id=? AND d.url=?
+               ORDER BY d.rowid DESC""",
+            (item.source_id, item.url),
+        ).fetchall()
+        for row in rows:
+            status = row["outbox_status"]
+            effective = False
+            if status == "submitted":
+                effective = True
+            elif status in ("pending", "uncertain"):
+                chunks = self.db.execute(
+                    "SELECT status, item_keys FROM outbox_chunks WHERE digest_id=?",
+                    (row["digest_id"],),
+                ).fetchall()
+                # 老版整条推送没有分段回执，未知结果同样需要人工核对。
+                effective = status == "uncertain" and not chunks
+                for c in chunks:
+                    if c["status"] not in ("submitted", "uncertain"):
+                        continue
+                    try:
+                        keys = json.loads(c["item_keys"] or "[]")
+                    except ValueError:
+                        keys = []
+                    if [item.source_id, item.url, row["version"]] in keys:
+                        effective = True
+                        break
+            if effective:
+                return True if any_version else (row["version"] == item.hash)
+        return False
+
+    def save_digest(self, digest_id: str, title: str, markdown: str, items: list[Item],
+                    queue: bool, meta_seen: dict | None = None, *, poster_pending=(), ocr_done=()):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO digests VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE
+                   SET title=excluded.title, markdown=excluded.markdown""", (digest_id, title, markdown)
+            )
+            if meta_seen is not None or poster_pending or ocr_done:
+                poster = {key: [[it.source_id, it.url, it.hash] for it in items_to_apply]
+                          for key, items_to_apply in (("pending", poster_pending), ("done", ocr_done))}
+                self.db.execute(
+                    """INSERT INTO digest_meta(digest_id, meta_json, poster_json) VALUES (?, ?, ?)
+                       ON CONFLICT(digest_id) DO UPDATE SET meta_json=excluded.meta_json, poster_json=excluded.poster_json""",
+                    (digest_id, json.dumps(meta_seen or {}, ensure_ascii=False), json.dumps(poster)),
+                )
+            if queue:
+                self.db.execute("INSERT OR IGNORE INTO outbox(digest_id,status) VALUES (?, 'pending')", (digest_id,))
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO digest_items VALUES (?, ?, ?, ?)",
+                    ((digest_id, item.source_id, item.url, item.hash) for item in items),
+                )
+
+    def digest_items_list(self, digest_id: str):
+        return self.db.execute(
+            "SELECT source_id, url, version FROM digest_items WHERE digest_id=?", (digest_id,)
+        ).fetchall()
+
+    def commit_digest_meta(self, digest_id: str, now: datetime):
+        with self.db:
+            self._apply_digest_meta(digest_id, now)
+
+    def _apply_digest_meta(self, digest_id: str, now: datetime):
+        row = self.db.execute(
+            """SELECT m.*, o.rowid AS sequence FROM digest_meta m JOIN outbox o USING(digest_id)
+               WHERE digest_id=? AND status='submitted' AND applied=0""", (digest_id,)
+        ).fetchone()
+        if not row:
+            return
+        meta = json.loads(row["meta_json"])
+        for kind, keys in meta.items():
+            if isinstance(keys, list) and keys:
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO seen_meta VALUES (?, ?, ?)",
+                    ((kind, str(key), now.isoformat()) for key in keys),
+                )
+        poster = json.loads(row["poster_json"])
+        for action in ("pending", "done"):
+            for source, url, version in poster.get(action, []):
+                changed = self.db.execute(
+                    """INSERT INTO poster_receipts VALUES (?, ?, ?)
+                       ON CONFLICT(source_id,url) DO UPDATE SET outbox_sequence=excluded.outbox_sequence
+                       WHERE poster_receipts.outbox_sequence<=excluded.outbox_sequence""",
+                    (source, url, row["sequence"]),
+                )
+                if not changed.rowcount:
+                    continue
+                if action == "pending":
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO poster_pending VALUES (?, ?, ?, ?)",
+                        (source, url, version, now.isoformat()),
+                    )
+                else:
+                    self.db.execute(
+                        "DELETE FROM poster_pending WHERE source_id=? AND url=? AND version=?",
+                        (source, url, version),
+                    )
+        self.db.execute("UPDATE digest_meta SET applied=1 WHERE digest_id=?", (digest_id,))
+
+    def mark_poster_pending(self, items: list[Item], now: datetime):
+        if not items:
+            return
+        with self.db:
+            self.db.executemany(
+                """INSERT INTO poster_pending(source_id, url, version, marked_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(source_id, url) DO UPDATE SET version=excluded.version, marked_at=excluded.marked_at""",
+                ((it.source_id, it.url, it.hash, now.isoformat()) for it in items),
+            )
+
+    def clear_poster_pending(self, items: list[Item]):
+        if not items:
+            return
+        with self.db:
+            self.db.executemany(
+                "DELETE FROM poster_pending WHERE source_id=? AND url=? AND version=?",
+                ((it.source_id, it.url, it.hash) for it in items),
+            )
+
+    def is_poster_pending(self, item: Item) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM poster_pending WHERE source_id=? AND url=? AND version=? LIMIT 1",
+            (item.source_id, item.url, item.hash),
+        ).fetchone() is not None
+
+    def delivery(self, digest_id: str):
+        return self.db.execute(
+            "SELECT * FROM outbox JOIN digests ON digest_id=id WHERE digest_id=?", (digest_id,)
+        ).fetchone()
+
+    def update_delivery(self, digest_id: str, status: str, detail: str, increment: bool = False):
+        with self.db:
+            self.db.execute("UPDATE outbox SET status=?, detail=?, attempts=attempts+? WHERE digest_id=?",
+                            (status, detail, increment, digest_id))
+            if status == "submitted":
+                self._apply_digest_meta(digest_id, datetime.now().astimezone())
+
+    def resolve(self, digest_id: str, status: str):
+        """人工核对待确认状态：确认 submitted 时仅标记 uncertain 段为已受理，绝不误标未发出的 pending 段。"""
+        with self.db:
+            current = self.db.execute(
+                "SELECT status FROM outbox WHERE digest_id=? AND status='uncertain'", (digest_id,)
+            ).fetchone()
+            if current is None:
+                raise ValueError("该日期没有待核对的日报")
+            if status == "pending":
+                self.db.execute(
+                    "UPDATE outbox_chunks SET status='pending', detail='人工置回待发' WHERE digest_id=? AND status='uncertain'",
+                    (digest_id,),
+                )
+                self.db.execute(
+                    "UPDATE outbox SET status='pending', detail='人工核对置回待发', attempts=0 WHERE digest_id=?",
+                    (digest_id,),
+                )
+            elif status == "submitted":
+                self.db.execute(
+                    "UPDATE outbox_chunks SET status='submitted', detail='人工核对已受理' WHERE digest_id=? AND status='uncertain'",
+                    (digest_id,),
+                )
+                remaining = self.db.execute(
+                    "SELECT COUNT(*) FROM outbox_chunks WHERE digest_id=? AND status NOT IN ('submitted','superseded')",
+                    (digest_id,),
+                ).fetchone()[0]
+                if remaining > 0:
+                    self.db.execute(
+                        "UPDATE outbox SET status='pending', detail='已核对待确认段，尚有未发段待续传', attempts=0 WHERE digest_id=?",
+                        (digest_id,),
+                    )
+                else:
+                    self.db.execute(
+                        "UPDATE outbox SET status='submitted', detail='人工核对全部已受理', attempts=0 WHERE digest_id=?",
+                        (digest_id,),
+                    )
+                    self._apply_digest_meta(digest_id, datetime.now().astimezone())
+
+    def later_chunk_coverage(self, digest_id: str, chunk) -> str:
+        """后单已有确切版本回执才能取代旧单中完全重合的待发段。"""
+        keys = json.loads(chunk["item_keys"])
+        if not keys:
+            return "none"
+        extra_links = set(URL_TOKEN_PATTERN.findall(chunk["content"])) - {key[1] for key in keys}
+        # 独立的论坛/搜索栏目可能没有 URL。无法证明其已送达时保留原段。
+        meta = self.db.execute("SELECT meta_json FROM digest_meta WHERE digest_id=?", (digest_id,)).fetchone()
+        has_meta = meta and any(json.loads(meta["meta_json"]).values())
+        covered = 0
+        for source, url, version in keys:
+            later = self.db.execute(
+                """SELECT c.item_keys, COALESCE(c.status, o.status) AS status
+                   FROM digest_items d JOIN outbox o USING(digest_id)
+                   LEFT JOIN outbox_chunks c USING(digest_id)
+                   WHERE o.rowid>(SELECT rowid FROM outbox WHERE digest_id=?)
+                     AND d.source_id=? AND d.url=? AND d.version=?
+                     AND COALESCE(c.status, o.status) IN ('submitted','uncertain')""",
+                (digest_id, source, url, version),
+            )
+            statuses = {row["status"] for row in later if row["item_keys"] is None
+                        or [source, url, version] in json.loads(row["item_keys"])}
+            if "submitted" in statuses:
+                covered += 1
+            elif "uncertain" in statuses:
+                return "uncertain"
+        if covered == len(keys) and not extra_links and not has_meta:
+            return "full"
+        return "partial" if covered else "none"
+
+    def init_chunks(self, digest_id: str, chunks: list[str], chunk_item_keys: list[list] | None = None):
+        if chunk_item_keys is None:
+            chunk_item_keys = _map_items_to_chunks(chunks, self.digest_items_list(digest_id))
+        with self.db:
+            self.db.executemany(
+                """INSERT OR IGNORE INTO outbox_chunks(digest_id, chunk_index, content, status, detail, item_keys)
+                   VALUES (?, ?, ?, 'pending', '', ?)""",
+                (
+                    (digest_id, idx, content, json.dumps(chunk_item_keys[idx], ensure_ascii=False))
+                    for idx, content in enumerate(chunks)
+                ),
+            )
+
+    def get_chunks(self, digest_id: str):
+        return self.db.execute(
+            "SELECT chunk_index, content, status, detail, item_keys FROM outbox_chunks WHERE digest_id=? ORDER BY chunk_index ASC",
+            (digest_id,),
+        ).fetchall()
+
+    def update_chunk(self, digest_id: str, chunk_index: int, status: str, detail: str):
+        with self.db:
+            self.db.execute(
+                "UPDATE outbox_chunks SET status=?, detail=? WHERE digest_id=? AND chunk_index=?",
+                (status, detail, digest_id, chunk_index),
+            )
+
+    def pending_slots(self):
+        return self.db.execute(
+            "SELECT digest_id, slot FROM slot_queue WHERE status='pending' ORDER BY enqueued_at ASC"
+        ).fetchall()
+
+    def complete_slot(self, digest_id: str):
+        with self.db:
+            self.db.execute("UPDATE slot_queue SET status='done' WHERE digest_id=?", (digest_id,))
+
+    def is_seen(self, kind: str, item_key: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM seen_meta WHERE kind=? AND item_key=? LIMIT 1", (kind, item_key)
+        ).fetchone() is not None
+
+    def mark_seen(self, kind: str, keys: list[str], now: datetime):
+        if not keys:
+            return
+        with self.db:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO seen_meta(kind, item_key, seen_at) VALUES (?, ?, ?)",
+                ((kind, str(k), now.isoformat()) for k in keys),
+            )
+
+    def outstanding(self):
+        return self.db.execute(
+            "SELECT digest_id, status, detail, attempts FROM outbox ORDER BY digest_id DESC LIMIT 10"
+        ).fetchall()
+
+    def wechat_health_issue(self, configured_ids: list[str], now: datetime, alert_days: int = 2) -> str | None:
+        """检查已配置公众号是否全部接口报错，或最近连续 N 个采集自然日内自动新增均为 0（彻底不受手动导入与长休眠干扰）。"""
+        if not configured_ids:
+            return None
+        placeholders = ",".join("?" for _ in configured_ids)
+        latest_runs = [self.latest_run(sid) for sid in configured_ids]
+        if all(r and r["attempted_at"] == now.isoformat() and r["status"] == "failed" for r in latest_runs):
+            details = "; ".join(f"{r['source_id']}: {r['detail']}" for r in latest_runs[:3])
+            return f"已配置的 {len(latest_runs)} 个公众号 Feed 全部抓取失败（{details}），请检查本地 we-mp-rss 服务或 Cookie 状态。"
+
+        # 仅考察最近 alert_days 个自然日窗口内的自动同步记录，避免“6天前跑过一次+今天空”误报
+        window_start = (now.date() - timedelta(days=alert_days - 1)).isoformat()
+        rows = self.db.execute(
+            f"""SELECT substr(attempted_at, 1, 10) AS run_day, SUM(auto_new_count) AS day_new
+                FROM source_runs
+                WHERE source_id IN ({placeholders})
+                  AND status IN ('ok','failed')
+                  AND substr(attempted_at, 1, 10) BETWEEN ? AND ?
+                GROUP BY run_day HAVING COUNT(DISTINCT source_id) = ?""",
+            [*configured_ids, window_start, now.date().isoformat(), len(configured_ids)],
+        ).fetchall()
+        if len(rows) < alert_days:
+            return None
+        if all((r["day_new"] or 0) == 0 for r in rows):
+            return (
+                f"已配置的 {len(configured_ids)} 个公众号近连续 {len(rows)} 个采集日自动新增均为 0，"
+                f"we-mp-rss Cookie 可能已静默过期，请登录后台检查。"
+            )
+        return None

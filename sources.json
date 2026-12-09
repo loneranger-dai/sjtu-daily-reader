@@ -1,0 +1,262 @@
+{
+  "timezone": "Asia/Shanghai",
+  "daily_time": "20:30",
+  "slots": {
+    "noon": {
+      "time": "12:30",
+      "label": "午班 · 轻量抢票场",
+      "thinking_level": "medium",
+      "include_shuiyuan": false,
+      "include_sogou": false
+    },
+    "evening": {
+      "time": "20:30",
+      "label": "晚班 · 全量总结场",
+      "thinking_level": "medium",
+      "include_shuiyuan": true,
+      "include_sogou": true
+    }
+  },
+  "initial_lookback_days": 30,
+  "overlap_hours": 48,
+  "publish_enabled": false,
+  "gemini_enabled": true,
+  "gemini_model": "gemini-4-hydrogen",
+  "gemini_thinking_level": "medium",
+  "poster_text_threshold": 150,
+  "max_poster_images_per_item": 2,
+  "max_total_poster_images": 8,
+  "zero_wechat_alert_days": 2,
+  "shuiyuan_url": "https://shuiyuan.sjtu.edu.cn/top?period=daily",
+  "shuiyuan_max_topics": 12,
+  "shuiyuan_allow_gemini": false,
+  "sogou_enabled": true,
+  "sogou_keywords": [
+    "上海交大 讲座 报名",
+    "上海交大 志愿 招募",
+    "上海交大 比赛 报名",
+    "上海交大 奖学金 申请"
+  ],
+  "websites": [
+    {
+      "id": "jwc",
+      "name": "教务处 · 面向学生的通知",
+      "url": "https://jwc.sjtu.edu.cn/index/mxxsdtz.htm",
+      "category": "教务和馆务",
+      "row": ".Newslist li",
+      "title": ".wz h2",
+      "date": ".sj",
+      "date_style": "day_ym",
+      "excerpt": ".wz p",
+      "detail": ".content-con",
+      "paginate": true
+    },
+    {
+      "id": "me",
+      "name": "机动学院 · 通知公告",
+      "url": "https://me.sjtu.edu.cn/index-tzgg.html",
+      "category": "机会与活动",
+      "row": ".u7 li:has(a[href*='/index-tzgg/'])",
+      "title": ".tit",
+      "date": ".time",
+      "date_style": "day_ym",
+      "detail": ".news-cont .txt",
+      "paginate": true,
+      "ignore_title": "寄档名单|档案寄送流程|博士生招生|系主任联席会议"
+    },
+    {
+      "id": "me-undergrad",
+      "name": "机动学院本科教学网",
+      "url": "https://me.sjtu.edu.cn/bkjx/tg_tzgg.html",
+      "category": "教务和馆务",
+      "row": ".tzgg-info li",
+      "title": ".txt",
+      "date": ".time",
+      "date_style": "md_year",
+      "detail": ".xwxq .c1",
+      "paginate": true
+    },
+    {
+      "id": "innovation",
+      "name": "学生创新中心 · 通知公告",
+      "url": "https://www.si.sjtu.edu.cn/content/news-list?menuIds=2,8,18&params=5&singlePage=1",
+      "category": "机会与活动",
+      "row": ".news-item",
+      "label_selector": ".tags .el-tag--warning",
+      "label": "通知公告",
+      "title": ".title",
+      "date": ".tags .el-tag--primary",
+      "excerpt": ".desc",
+      "detail": "#content-print > div",
+      "ignore_title": "值班表|结项名单公示"
+    },
+    {
+      "id": "affairs",
+      "name": "学生事务中心 · 通知公告",
+      "url": "https://affairs.sjtu.edu.cn/list.jsp?urltype=tree.TreeTempUrl&wbtreeid=1011",
+      "category": "机会与活动",
+      "row": ".article-list a.list-item",
+      "title": "h2",
+      "date": ".list-date",
+      "date_style": "day_ym",
+      "detail": ".article-content"
+    },
+    {
+      "id": "lectures",
+      "name": "新闻学术网 · 学术讲座",
+      "url": "https://news.sjtu.edu.cn/xsjz/index.html",
+      "category": "机会与活动",
+      "row": "#xsjz .list-5 li",
+      "title": ".title",
+      "date": ".time",
+      "location": ".address",
+      "event_date": true,
+      "detail": ".Article_content"
+    },
+    {
+      "id": "sjtu",
+      "name": "交大中文主页 · 通知公告",
+      "url": "https://www.sjtu.edu.cn/tg/",
+      "category": "机会与活动",
+      "row": ".list-date li",
+      "title": "a",
+      "date": ".time",
+      "detail": ".Article_content",
+      "ignore_title": "无直接股权关系的声明|代表候选人.*见面会|报刊订阅|献血名单"
+    },
+    {
+      "id": "library",
+      "name": "图书馆 · 新闻通告",
+      "url": "https://old.lib.sjtu.edu.cn/f/content/list.shtml?Lid=3",
+      "category": "教务和馆务",
+      "row": ".resource_li_table",
+      "title": ".resource_content_title",
+      "date": ".resource_content_time",
+      "excerpt": ".resource_content_nr",
+      "detail": "body",
+      "iframe": "#external-frame",
+      "ignore_title": "馆长荐书|图书馆举办|图书馆参加|趣味运动会|年终总结暨学术研讨会|调研交流|创新论坛|来我馆"
+    },
+    {
+      "id": "shss-notice",
+      "name": "人文学院 · 通知公示",
+      "url": "https://shss.sjtu.edu.cn/Web/Notice/13",
+      "category": "人文学院专属",
+      "row": ".noticeList li",
+      "title": ".h3",
+      "date": ".em",
+      "detail": ".newsInfoCon",
+      "paginate": true,
+      "ignore_title": "聘期考核|教职工|人才招聘|博士后招聘|三八红旗手|管理服务奖|博士研究生招生|研究生优秀奖学金"
+    },
+    {
+      "id": "shss-lectures",
+      "name": "人文学院 · 学术讲座",
+      "url": "https://shss.sjtu.edu.cn/Web/Notice/357",
+      "category": "人文学院专属",
+      "row": ".noticeList li",
+      "title": ".h3",
+      "date": ".em",
+      "detail": ".newsInfoCon",
+      "paginate": true
+    }
+  ],
+  "wechat": [
+    {
+      "id": "wx-me-study",
+      "name": "上海交大机动本科教务办",
+      "category": "教务和馆务",
+      "feed_env": "WX_FEED_ME_STUDY"
+    },
+    {
+      "id": "wx-me-students",
+      "name": "SJTUME锤锤",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_ME_STUDENTS"
+    },
+    {
+      "id": "wx-me-career",
+      "name": "SJTUME职业发展中心",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_ME_CAREER"
+    },
+    {
+      "id": "wx-jwc",
+      "name": "上海交通大学教务处",
+      "category": "教务和馆务",
+      "feed_env": "WX_FEED_JWC"
+    },
+    {
+      "id": "wx-innovation",
+      "name": "上海交通大学学生创新中心",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_INNOVATION"
+    },
+    {
+      "id": "wx-students-union",
+      "name": "上海交通大学学生联合会",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_STUDENTS_UNION"
+    },
+    {
+      "id": "wx-yiyou",
+      "name": "益友sjtu",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_YIYOU"
+    },
+    {
+      "id": "wx-affairs",
+      "name": "上海交通大学学生事务中心",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_AFFAIRS"
+    },
+    {
+      "id": "wx-zhiyuan",
+      "name": "上海交通大学致远学院学生会",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_ZHIYUAN"
+    },
+    {
+      "id": "wx-scs",
+      "name": "SCS计语",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_SCS"
+    },
+    {
+      "id": "wx-ic",
+      "name": "芯信青年",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_IC"
+    },
+    {
+      "id": "wx-yuanyuan",
+      "name": "交大源源",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_YUANYUAN"
+    },
+    {
+      "id": "wx-lecture",
+      "name": "上海交通大学励志讲坛",
+      "category": "机会与活动",
+      "feed_env": "WX_FEED_LECTURE"
+    },
+    {
+      "id": "wx-library",
+      "name": "上海交通大学图书馆",
+      "category": "教务和馆务",
+      "feed_env": "WX_FEED_LIBRARY"
+    },
+    {
+      "id": "wx-shss-official",
+      "name": "上海交通大学人文学院",
+      "category": "人文学院专属",
+      "feed_env": "WX_FEED_SHSS_OFFICIAL"
+    },
+    {
+      "id": "wx-shss-renwen",
+      "name": "仁闻网络文化工作室",
+      "category": "人文学院专属",
+      "feed_env": "WX_FEED_SHSS_RENWEN"
+    }
+  ]
+}

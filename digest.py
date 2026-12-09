@@ -1,0 +1,535 @@
+import argparse
+from dataclasses import replace
+from datetime import datetime, timedelta
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from time import monotonic, sleep
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+import requests
+
+from campus_digest.collect import (
+    collect_feed,
+    collect_manual,
+    collect_shuiyuan,
+    collect_sogou_discovery,
+    describe_error,
+    fetch,
+    find_next_page_url,
+    parse_website,
+    read_detail,
+    request_budget,
+)
+from campus_digest.delivery import deliver, send_alert, valid_webhook
+from campus_digest.report import order_items, render
+from campus_digest.state import State, enqueue_slot, is_slot_done, run_lock
+
+
+ROOT = Path(__file__).resolve().parent
+DELIVERY_LABELS = {"missing": "无待发记录", "pending": "待发", "submitted": "已受理", "uncertain": "待核对"}
+COLLECTION_BUDGET_SECONDS = 480  # 采集阶段总硬预算 8 分钟，为 AI 与推送预留充足时间
+RECENT_CACHE_TTL_SECONDS = 12 * 3600  # 近 7 天内的通知正文缓存 12 小时后复检，防同 URL 同标题修订漏抓
+MAX_PAGINATE_PAGES = 5
+
+
+def resolve_slot(slot_arg: str, now: datetime) -> str:
+    if slot_arg in ("noon", "evening"):
+        return slot_arg
+    return "noon" if now.hour < 16 else "evening"
+
+
+def _can_reuse_cached_detail(row, cached, now: datetime, check=None) -> bool:
+    """仅当列表元数据未变、无待补附件且未超近期复检 TTL 时才复用缓存详情。"""
+    if cached is None or (check and check["needs_retry"]):
+        return False
+    if cached.detail_status.startswith(("正文未核实", "正文区域未匹配", "正文受限")):
+        return False
+    if not (cached.body_text or cached.images):
+        return False
+    # 标题、发布日或摘要变化 -> 立即重抓详情，绝不挡住真实更正
+    if row.title != cached.title:
+        return False
+    if row.published_at and row.published_at != cached.published_at:
+        return False
+    if (row.excerpt, row.location, row.event_at) != (cached.excerpt, cached.location, cached.event_at):
+        return False
+    # 若曾有附件提取失败，允许复抓补齐附件文本
+    if any(att.get("status") == "附件待核实" for att in cached.attachments):
+        return False
+    # 近 7 天内的新通知，超过 12 小时复检一次，捕获同标题同 URL 的正文修订
+    recent_cutoff = (now - timedelta(days=7)).date().isoformat()
+    pub = cached.published_at or cached.fetched_at[:10]
+    if pub >= recent_cutoff:
+        last_ts = datetime.fromisoformat((check and check["checked_at"]) or cached.updated_at or cached.fetched_at)
+        if (now - last_ts).total_seconds() >= RECENT_CACHE_TTL_SECONDS:
+            return False
+    return True
+
+
+def _source_deadline(deadline, remaining_sources):
+    if deadline is None:
+        return None
+    start = monotonic()
+    return start + max(0, deadline - start) / remaining_sources
+
+
+def _out_of_time(deadline):
+    return deadline is not None and monotonic() >= deadline
+
+
+def _collect_website(state, source, now, since, initial, deadline):
+    sid = source["id"]
+    checkpoint = state.page_checkpoint(sid)
+    if checkpoint:
+        since = min(since, checkpoint["since"])
+    resume = checkpoint["next_url"] if checkpoint else None
+    page_url = source["url"]
+    pages = set()
+    rows = {}
+    problem = ""
+    next_page = resume
+    gap = False
+    while page_url and len(pages) < MAX_PAGINATE_PAGES:
+        if _out_of_time(deadline):
+            problem = "达到本站时间预算"
+            next_page = next_page or page_url
+            break
+        try:
+            try:
+                data, base = fetch(page_url)
+            except (requests.Timeout, requests.ConnectionError):
+                if deadline is not None and deadline - monotonic() < 1:
+                    raise
+                data, base = fetch(page_url)
+            page_rows = parse_website(data, source, base, now)
+        except Exception as error:
+            problem = "列表读取失败，" + describe_error(error)
+            next_page = next_page or page_url
+            break
+        pages.add(page_url)
+        for row in page_rows:
+            rows.setdefault(row.url, row)
+        dates = [r.published_at for r in page_rows if r.published_at]
+        # A pinned older announcement cannot establish the lower bound of a whole page.
+        covered = bool(dates and len(dates) == len(page_rows) and max(dates) < since)
+        next_page = find_next_page_url(data, base, source) if source.get("paginate") and not covered else None
+        if resume and page_url == source["url"] and resume != page_url:
+            next_page = resume
+        if next_page in pages:
+            problem = "列表翻页链接循环"
+            next_page = None
+        if not next_page:
+            gap = bool(dates and min(dates) > since)
+        page_url = next_page
+
+    candidates = [r for r in rows.values()
+                  if (not r.published_at or r.published_at >= min(since, initial))
+                  and (not r.event_at or r.event_at[:10] >= now.date().isoformat())
+                  and not re.search(source.get("ignore_title", r"(?!)"), r.title)]
+    retries = state.pending_detail_items(sid, {r.url for r in candidates}, limit=3)
+    items = []
+    results = {}
+    reused = pending = 0
+    work = retries + candidates
+    checks = {row.url: state.detail_check(sid, row.url) for row in work}
+    work.sort(key=lambda row: checks[row.url]["attempted_at"] if checks[row.url] else "")
+    retry_urls = {row.url for row in retries}
+    for row in work:
+        cached = state.get_cached_item(sid, row.url)
+        if row.url not in retry_urls and _can_reuse_cached_detail(row, cached, now, checks[row.url]):
+            items.append(cached)
+            reused += 1
+            continue
+        if _out_of_time(deadline):
+            pending += 1
+            if row.url not in retry_urls:
+                items.append(row)
+            continue
+        fresh = replace(row, body_text="", images=[], attachments=[], detail_status="正文未核实")
+        fetched = read_detail(fresh, source)
+        success = (not fetched.detail_status.startswith(("正文未核实", "正文区域未匹配", "正文受限"))
+                   and not any(a.get("status") == "附件待核实" for a in fetched.attachments))
+        results[row.url] = success
+        pending += int(not success)
+        items.append(fetched)
+
+    status = "partial" if problem or gap or next_page or pending else "ok"
+    if not pages:
+        status = "deferred" if _out_of_time(deadline) and "失败" not in problem else "failed"
+    detail = (f"列表可读({len(pages)}页)，共 {len(rows)} 条，候选 {len(candidates)} 条"
+              f"（复用缓存 {reused}），已取正文 {sum(bool(r.body_text) for r in items)} 条")
+    if problem:
+        detail += "，" + problem
+    if next_page or gap:
+        detail += "，未覆盖到目标起点" + ("，已保存翻页断点" if next_page else "，未找到更早列表页")
+    if pending:
+        detail += f"，正文或附件待补抓 {pending} 条"
+    state.record(sid, now, status, detail, items, since, detail_results=results, next_page=next_page)
+    logging.info("%s · %s", source["name"], detail)
+
+
+def collect_websites(state: State, config: dict, now: datetime, deadline: float | None = None):
+    initial = (now - timedelta(days=config["initial_lookback_days"])).date().isoformat()
+    sources = config["websites"]
+    for index, source in enumerate(sources):
+        last = state.last_success(source["id"])
+        since = (last - timedelta(hours=config["overlap_hours"])).date().isoformat() if last else initial
+        end = _source_deadline(deadline, len(sources) - index)
+        with request_budget(end):
+            _collect_website(state, source, now, since, initial, end)
+
+
+def _werss_sync_state_file() -> Path | None:
+    custom_dir = os.getenv("WERSS_APP_DIR", "").strip()
+    candidates = (
+        [Path(custom_dir) / "data" / "sync_state.json"]
+        if custom_dir
+        else [
+            ROOT / "we-mp-rss" / "app" / "data" / "sync_state.json",
+            ROOT / "we-mp-rss" / "data" / "sync_state.json",
+        ]
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _wait_for_werss_sync_if_running(deadline: float | None):
+    """若本机 we-mp-rss 正在执行休眠唤醒后的补同步，礼貌等待其完成（最多 5 分钟且服从整轮预算）。"""
+    state_file = _werss_sync_state_file()
+    if state_file is None:
+        return
+    waited = False
+    max_until = monotonic() + 300.0
+    if deadline is not None:
+        max_until = min(max_until, deadline - 20.0)
+    while monotonic() < max_until:
+        try:
+            info = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not info.get("running"):
+            if waited:
+                logging.info("we-mp-rss 公众号同步已完成，继续读取最新 Feed")
+            return
+        import time as _time
+        if _time.time() - float(info.get("started_at") or 0) > 600:
+            return
+        if not waited:
+            logging.info("检测到 we-mp-rss 正在同步公众号，等待其完成再拉取 Feed...")
+            waited = True
+        sleep(5)
+
+
+def collect_wechat(state: State, config: dict, now: datetime, deadline: float | None = None) -> list[str]:
+    sources = config["wechat"]
+    configured_ids: list[str] = []
+    manual_issue = ""
+    try:
+        imported = collect_manual(ROOT / "data" / "wechat-manual.json", {src["id"] for src in sources}, now)
+    except (ValueError, OSError) as error:
+        imported = []
+        manual_issue = f"手动导入失败（{describe_error(error)}）"
+        logging.warning("%s", manual_issue)
+
+    for index, source in enumerate(sources):
+        if os.getenv(source["feed_env"], "").strip():
+            configured_ids.append(source["id"])
+        local = [item for item in imported if item.source_id == source["id"]]
+        end = _source_deadline(deadline, len(sources) - index)
+        try:
+            if _out_of_time(end):
+                items, status, detail = [], "deferred", "达到时间预算，跳过本轮 Feed 读取"
+            else:
+                with request_budget(end):
+                    items, status, detail = collect_feed(source, now)
+        except Exception as error:
+            items, status, detail = [], "failed", "Feed 读取失败，" + describe_error(error)
+        auto_urls = {item.url for item in items}
+        if local:
+            detail += f"，手动导入 {len(local)} 条"
+        if manual_issue:
+            detail += f"，{manual_issue}"
+        merged = {item.url: item for item in local + items}
+        state.record(source["id"], now, status, detail, list(merged.values()), auto_urls=auto_urls)
+        logging.info("%s · %s", source["name"], detail)
+    return configured_ids
+
+
+def save_file(path: Path, content: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(content, encoding="utf-8")
+    temp.replace(path)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="交大个人情报雷达")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--once", action="store_true", help="采集并生成日报，按配置处理推送")
+    actions.add_argument("--dry-run", action="store_true", help="采集并生成本地预览（不推送微信）")
+    actions.add_argument("--report-only", action="store_true", help="仅从 SQLite 生成本地预览")
+    actions.add_argument("--retry-delivery", action="store_true", help="重试指定日报的待发记录")
+    actions.add_argument("--delivery-status", action="store_true", help="列出最近的推送记录")
+    actions.add_argument("--resolve-delivery", choices=["submitted", "pending"], help="人工核对待确认状态")
+    actions.add_argument("--send-test", action="store_true", help="发送一条固定文字的微信测试消息")
+    parser.add_argument("--slot", choices=["auto", "noon", "evening"], default="auto",
+                        help="运行班次：noon(12:30轻量抢票) / evening(20:30全量总结) / auto(按当前时间自动判断)")
+    parser.add_argument("--force", action="store_true", help="即使本轮无新增也强制调用 AI 并生成/推送")
+    parser.add_argument("--date", help="处理的日报 ID（如 2026-12-05-evening 或 2026-12-05）")
+    parser.add_argument("--werss-app-dir", help="覆盖本地 we-mp-rss 目录（用于定位 sync_state.json）")
+    parser.add_argument("--werss-base-url", help="覆盖健康告警中的 we-mp-rss 访问地址")
+    args = parser.parse_args()
+    if args.date and not (args.retry_delivery or args.resolve_delivery):
+        parser.error("--date 仅用于 --retry-delivery 或 --resolve-delivery")
+    return args
+
+
+def attempt(state: State, digest_id: str, webhook_url: str, now: datetime, *, manual_retry: bool = False) -> int:
+    if not valid_webhook(webhook_url):
+        logging.error("请在 .env 中填写企业微信群机器人 WECOM_WEBHOOK（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...）")
+        return 2
+    result = deliver(state, digest_id, webhook_url, manual_retry=manual_retry)
+    delivery = state.delivery(digest_id)
+    detail = delivery["detail"] if delivery else ""
+    logging.info("%s · %s · %s", digest_id, DELIVERY_LABELS[result], detail)
+    if result == "submitted":
+        return 0
+    return 2
+
+
+def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_id: str) -> int:
+    today = now.date().isoformat()
+    slot_cfg = config.get("slots", {}).get(slot, {})
+    webhook = os.getenv("WECOM_WEBHOOK", "").strip()
+
+    publish = args.once and config["publish_enabled"]
+    existing = state.delivery(digest_id) if publish else None
+    if existing:
+        if existing["status"] == "submitted":
+            state.commit_digest_meta(digest_id, now)
+            logging.info("%s 已受理，本班次跳过重复推送", digest_id)
+            return 0
+        return attempt(state, digest_id, webhook, now)
+
+    configured_wx_ids: list[str] = []
+    shuiyuan_topics: list[dict] = []
+    shuiyuan_status = ""
+    sogou_leads: list[dict] = []
+    sogou_status = ""
+
+    if not args.report_only:
+        deadline = monotonic() + COLLECTION_BUDGET_SECONDS
+        include_sy = slot_cfg.get("include_shuiyuan", slot == "evening")
+        include_sg = slot_cfg.get("include_sogou", slot == "evening") and config.get("sogou_enabled", True)
+        # Keep time for the local feeds and evening-only sources even when a website stalls.
+        sogou_reserve = 30 if include_sg else 0
+        forum_reserve = 75 if include_sy else 0
+        feed_deadline = deadline - forum_reserve - sogou_reserve
+        collect_websites(state, config, now, deadline=feed_deadline - 40)
+        _wait_for_werss_sync_if_running(feed_deadline)
+        configured_wx_ids = collect_wechat(state, config, now, deadline=feed_deadline)
+
+        alert_days = int(config.get("zero_wechat_alert_days", 2))
+        health_issue = state.wechat_health_issue(configured_wx_ids, now, alert_days=alert_days)
+        if health_issue:
+            logging.warning("公众号健康告警：%s", health_issue)
+            if publish and valid_webhook(webhook):
+                alert_id = f"alert-{today}"
+                werss_url = os.getenv("WERSS_BASE_URL", "http://127.0.0.1:8001").strip().rstrip("/") or "http://127.0.0.1:8001"
+                send_alert(
+                    state, alert_id,
+                    f"交大情报雷达告警（{today}）",
+                    f"⚠️ 交大情报雷达告警（{today}）：公众号抓取异常\n\n{health_issue}\n\n请打开 {werss_url} 检查 we-mp-rss 状态并重新扫码。",
+                    webhook,
+                )
+
+        if include_sy and monotonic() < deadline - sogou_reserve:
+            max_topics = int(config.get("shuiyuan_max_topics", 12))
+            raw_sy, _, shuiyuan_status = collect_shuiyuan(now, max_topics=max_topics, deadline=deadline - sogou_reserve)
+            shuiyuan_topics = [t for t in raw_sy if not state.is_seen("shuiyuan", str(t["id"]))]
+            logging.info("水源今日爆贴 · %s（未报新帖 %d 条）", shuiyuan_status, len(shuiyuan_topics))
+
+        if include_sg and monotonic() < deadline:
+            known_accounts = {src["name"] for src in config["wechat"]}
+            raw_sg, _, sogou_status = collect_sogou_discovery(
+                config.get("sogou_keywords", []), known_accounts, deadline=deadline
+            )
+            sogou_leads = [l for l in raw_sg if not state.is_seen("sogou", f"{l['account']}::{l['title']}")]
+            logging.info("搜狗 24h 泛扫 · %s（未报新线索 %d 条）", sogou_status, len(sogou_leads))
+
+    gemini_ready = bool(
+        not args.report_only and config.get("gemini_enabled", True) and os.getenv("GEMINI_API_KEY", "").strip()
+    )
+    pending_groups = order_items(state, config, now, include_poster_retry=gemini_ready)
+    if (
+        not pending_groups and not shuiyuan_topics and not sogou_leads
+        and not args.dry_run and not args.report_only and not args.force
+    ):
+        logging.info("%s 本班次无新增内容，直接跳过 Gemini 调用与推送", digest_id)
+        return 0
+
+    title, markdown, items, meta_seen, poster_pending, ocr_done = render(
+        state, config, now,
+        use_model=not args.report_only,
+        slot=slot,
+        shuiyuan_topics=shuiyuan_topics,
+        sogou_leads=sogou_leads,
+        shuiyuan_status=shuiyuan_status,
+        sogou_status=sogou_status,
+    )
+    if publish and not args.force and not (items or ocr_done or any(meta_seen.values())):
+        logging.info("%s 没有可刊发的新内容，保留尚待补识的海报", digest_id)
+        return 0
+    path = ROOT / "out" / (f"{digest_id}.txt" if publish else f"{digest_id}.preview.txt")
+    save_file(path, markdown)
+    state.save_digest(
+        digest_id if publish else f"preview-{digest_id}",
+        title, markdown, items, queue=publish, meta_seen=meta_seen,
+        poster_pending=poster_pending, ocr_done=ocr_done,
+    )
+    logging.info("本地报告 %s", path)
+    if not publish:
+        return 0
+    return attempt(state, digest_id, webhook, now)
+
+
+def run(args, config: dict, now: datetime, state: State):
+    today = now.date().isoformat()
+    slot = resolve_slot(args.slot, now)
+    webhook = os.getenv("WECOM_WEBHOOK", "").strip()
+    digest_id = args.date if args.date else f"{today}-{slot}"
+
+    if args.delivery_status:
+        for row in state.outstanding():
+            print(row["digest_id"], DELIVERY_LABELS[row["status"]], row["detail"], f"尝试 {row['attempts']} 次")
+        return 0
+    if args.resolve_delivery:
+        state.resolve(digest_id, args.resolve_delivery)
+        logging.info("%s · 人工核对为%s", digest_id, DELIVERY_LABELS[args.resolve_delivery])
+        return 0
+    if args.send_test:
+        probe = f"test-{today}"
+        if not state.delivery(probe):
+            state.save_digest(
+                probe,
+                "交大情报雷达测试",
+                f"📡 交大个人情报雷达测试消息（{now:%Y-%m-%d %H:%M}）\n企业微信群机器人纯文本直连通道正常！",
+                [],
+                queue=True,
+            )
+        return attempt(state, probe, webhook, now)
+    if args.retry_delivery:
+        return attempt(state, digest_id, webhook, now, manual_retry=True)
+
+    if not (args.once and config["publish_enabled"]):
+        return run_slot(args, config, now, state, slot, digest_id)
+
+    # 正式班次：持续消费持久待办队列，仅在 rc == 0（投递成功或确无新增）时结单
+    overall_rc = 0
+    visited: set[str] = set()
+    while True:
+        queued = [r for r in state.pending_slots() if r["digest_id"] not in visited]
+        if not queued:
+            break
+        for row in queued:
+            q_id, q_slot = row["digest_id"], row["slot"]
+            visited.add(q_id)
+            logging.info("执行班次：%s (%s)", q_id, q_slot)
+            try:
+                rc = run_slot(args, config, now, state, q_slot, q_id)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                logging.error("班次 %s 保留待办（%s）", q_id, type(error).__name__)
+                rc = 2
+            if rc == 0:
+                state.complete_slot(q_id)
+            else:
+                overall_rc = rc
+    return overall_rc
+
+
+def run_with_slot_handoff(
+    directory: Path,
+    digest_id: str,
+    slot: str,
+    now: datetime,
+    execute_fn,
+    *,
+    is_once: bool,
+    retry_interval: float = 2.0,
+    max_wait: float = 180.0,
+) -> int:
+    """争锁前入队；若锁忙则等待并重试接手，彻底消除“前进程查空释放锁、后进程退出丢班”竞态窗口。"""
+    if is_once:
+        enqueue_slot(directory, digest_id, slot, now)
+
+    wait_until = monotonic() + max_wait
+    while True:
+        with run_lock(directory) as acquired:
+            if acquired:
+                return execute_fn()
+        if not is_once:
+            logging.warning("运行锁忙，本次操作未执行")
+            return 1
+        if is_slot_done(directory, digest_id):
+            logging.info("班次 %s 已由持锁进程顺序完成", digest_id)
+            return 0
+        if monotonic() >= wait_until:
+            logging.warning("等待运行锁超时，班次 %s 保留在待办队列等待下次补跑", digest_id)
+            return 1
+        sleep(retry_interval)
+
+
+def main() -> int:
+    args = parse_args()
+    load_dotenv(ROOT / ".env", interpolate=False)
+    if getattr(args, "werss_app_dir", None):
+        os.environ["WERSS_APP_DIR"] = args.werss_app_dir
+    if getattr(args, "werss_base_url", None):
+        os.environ["WERSS_BASE_URL"] = args.werss_base_url
+    config = json.loads((ROOT / "sources.json").read_text(encoding="utf-8-sig"))
+    publish_env = os.getenv("PUBLISH_ENABLED", "").strip().lower()
+    if publish_env in {"1", "true", "yes", "on"}:
+        config["publish_enabled"] = True
+    elif publish_env in {"0", "false", "no", "off"}:
+        config["publish_enabled"] = False
+    now = datetime.now(ZoneInfo(config["timezone"]))
+    if sys.stdout.encoding:
+        sys.stdout.reconfigure(errors="backslashreplace")
+    if sys.stderr.encoding:
+        sys.stderr.reconfigure(errors="backslashreplace")
+    logdir = ROOT / "logs"
+    logdir.mkdir(exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler(logdir / f"{now.date().isoformat()}.log", encoding="utf-8"),
+        ],
+    )
+    directory = ROOT / "data"
+    slot = resolve_slot(args.slot, now)
+    digest_id = f"{now.date().isoformat()}-{slot}"
+
+    def execute_locked() -> int:
+        with State(directory) as state:
+            return run(args, config, now, state)
+
+    try:
+        return run_with_slot_handoff(
+            directory, digest_id, slot, now, execute_locked, is_once=args.once and config["publish_enabled"]
+        )
+    except (OSError, ValueError, sqlite3.Error) as error:
+        logging.error("运行失败（%s）", type(error).__name__)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

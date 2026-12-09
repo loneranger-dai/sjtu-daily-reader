@@ -1,0 +1,70 @@
+# ===== 密钥与环境配置 =====
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.lic
+*.pfx
+*.p12
+
+# ===== Python 虚拟环境与缓存 =====
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# ===== 运行时数据、日志与本地输出 =====
+data/
+out/
+logs/
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+*.tmp
+*.bak
+
+# ===== 第三方自托管上游服务（含本地 Cookie 与数据库）=====
+we-mp-rss/
+werss-data/
+
+# ===== 模型权重、大体积测试素材与临时文档 =====
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.gguf
+*.ckpt
+*.h5
+*.parquet
+*.zip
+*.tar.gz
+*.7z
+*.docx
+wechat-manual.json
+
+# ===== IDE 与操作系统垃圾文件 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+=

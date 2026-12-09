@@ -1,0 +1,184 @@
+# SJTU Daily Reader（交大个人情报雷达）
+
+面向上海交通大学本科生的本地自动化校园信息聚合与筛选工具。按午、晚双班自动采集校内官网、核心公众号、水源社区与搜狗微信公开信息，通过多模态大模型提取结构化行动要点，并经企业微信群机器人推送到个人微信。
+
+## 核心特性
+
+- **多源异构采集**：统一接入 10 个校内官网（其中 5 个列表页已配置自动翻页，支持正文与 PDF/DOCX 附件文本提取）、16 个核心公众号（本地自托管 `we-mp-rss`）、水源社区日榜（Discourse 官方只读 `User-Api-Key`，默认不发送至外部大模型）及搜狗微信 24 小时关键词泛扫。
+- **午晚双班分流调度**：午班（12:30）仅拉取官网与公众号新增，聚焦选课、讲座与抢票；晚班（20:30）补充水源热帖与全网泛扫，输出全天汇总。
+- **按需多模态海报识图**：当通知纯文本低于阈值（实际按 `max(poster_text_threshold, 220)` 字判定）或疑似纯图海报时，自动提取正文/封面图片（校验文件头魔数、空 `Referer` 绕过防盗链、单批 ≤8 张且 ≤8 MB 限流），与文本打包进行单次多模态推理。
+- **结构化 JSON 校验与规则兜底**：使用 Gemini Structured Outputs（JSON Schema）约束模型输出，由 Python 确定性渲染纯文本日报并按原文索引回填 URL；内置高优教务/截止类保护规则，同时过滤纯活动回顾与已结束公示；正文未补齐的公众号文章不会被永久丢弃。
+- **安全分片与状态化投递恢复**：适配企业微信群机器人 2048 字节上限，实现 URL 不可拆分的 UTF-8 字节级分片（单段 ≤1900 字节；单条超过 1888 字节的极端 URL 会隔离省略以保障其余通知投递），配合 SQLite `outbox_chunks` 表持久化每段状态：普通 `pending` 段落可通过 `--retry-delivery` 从断点续传（若遇到混合段显式补发，可能带上已由后续班次受理的条目），`uncertain`（回执不明）暂停等待人工核对并通过 `--resolve-delivery` 解除。
+- **代理隔离与无人值守容错**：所有国内/本地源（`*.sjtu.edu.cn`、`127.0.0.1`、`qyapi.weixin.qq.com` 等）显式绕过系统代理直连，仅 Gemini API 使用代理并内置休眠唤醒端口探测重试；配合 Windows 任务计划程序 `StartWhenAvailable`、独立 SQLite 文件锁与 `slot_queue` 实现合盖补跑与无竞态班次交接。
+
+## 系统架构与工作流
+
+```mermaid
+flowchart TD
+    subgraph Sources["多源数据层"]
+        W["10 个校内官网 (静态HTML + 翻页/附件)"]
+        WX["16 个核心公众号 (本地 we-mp-rss)"]
+        SY["水源社区日榜 (晚班 · 只读 User-Api-Key)"]
+        SG["搜狗微信 24h 泛扫 (晚班)"]
+    end
+
+    subgraph Orchestrator["主调度层 (digest.py)"]
+        LOCK["SQLite 独立文件锁 + slot_queue 班次交接"]
+        COL["collect.py: 直连抓取 / 秀米清洗 / 魔数校验海报"]
+        DB[("state.py: SQLite 状态库 (增量去重 / 版本追踪 / outbox_chunks)")]
+    end
+
+    subgraph AI["筛选与渲染层 (report.py)"]
+        LLM["Gemini 多模态推理 (Structured JSON + thinking=medium)"]
+        RULE["确定性纯文本渲染 + URL 原样回填 + 高优教务兜底"]
+    end
+
+    subgraph Delivery["投递层 (delivery.py)"]
+        CHUNK["UTF-8 <=1900B 安全分片 (pending 续传 / uncertain 核对)"]
+        WECOM["企业微信群机器人 Webhook (纯文本直连)"]
+        USER["个人微信 (通过企业微信插件接收)"]
+    end
+
+    W --> COL
+    WX --> COL
+    SY --> COL
+    SG --> COL
+    LOCK --> COL
+    COL --> DB
+    DB -->|"有新增或正文更新"| LLM
+    DB -->|"无新增直接跳过"| SKIP["结束本轮 (零 API 消耗)"]
+    LLM --> RULE
+    RULE --> CHUNK
+    CHUNK --> WECOM
+    WECOM --> USER
+```
+
+## 技术栈
+
+| 模块 | 技术选型 |
+| --- | --- |
+| 运行环境与语言 | Python 3.11+、Windows PowerShell、Windows Task Scheduler |
+| 采集与解析 | `requests`、`beautifulsoup4`、`feedparser`、`pypdf`、`python-docx`、`cryptography` |
+| 公众号上游服务 | 本地自托管 [`we-mp-rss`](https://github.com/rachelos/we-mp-rss)（已验证版本 `v1.5.3` + Playwright Chromium） |
+| 持久化与并发 | SQLite（外键约束、独立文件锁、版本去重、分段投递状态表） |
+| AI 推理 | `google-genai`（Gemini 多模态 + Structured Outputs） |
+| 推送通道 | 企业微信群机器人 Webhook（纯文本） |
+| 质量保障 | `unittest`（71 项单元测试覆盖采集、容错、渲染、投递恢复与安全启动） |
+
+## 目录结构
+
+```text
+.
+├── digest.py                  # 主入口：双班调度、采集编排、并发锁与健康告警
+├── sources.json               # 声明式信息源配置（默认 publish_enabled=false）
+├── requirements.txt           # Python 依赖清单
+├── .env.example               # 环境变量模板（密钥默认留空）
+├── LICENSE                    # MIT 开源许可证
+├── campus_digest/
+│   ├── collect.py             # 多源抓取、翻页、附件文本提取、海报下载与校验
+│   ├── report.py              # Gemini 多模态筛选、JSON Schema 校验与纯文本渲染
+│   ├── delivery.py            # 企微 Webhook 投递、UTF-8 字节分片与状态恢复
+│   ├── state.py               # SQLite 建表迁移、增量去重、outbox_chunks 与告警检测
+│   └── types.py               # 核心数据结构定义
+├── scripts/
+│   ├── run_we_mp_rss_safe.py  # 安全启动包装器（默认回环监听、不打印环境变量、内置 Redis 强制回环且默认关闭）
+│   ├── start_we_mp_rss.ps1    # 启动本地 we-mp-rss（兼容标准/子目录布局，支持参数与 WERSS_* 覆盖）
+│   ├── get_shuiyuan_key.py    # Discourse 官方 RSA 授权获取水源只读 Key
+│   └── register_tasks.ps1     # 注册 Windows 午班/晚班（检测到上游时附带注册 WeRSS 自启并持久化参数）
+└── tests/                     # 71 项单元测试
+```
+
+## 快速开始
+
+### 1. 安装依赖
+
+```powershell
+git clone <your-repo-url>
+cd sjtu-daily-reader
+
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+> 仓库内置 Prompt（`campus_digest/report.py`）默认以交大双专业本科生为例，开源复用时可按需修改为你自己的学院与关注重点。
+
+### 2. 分阶段验证（离线 -> 本地 -> 联网预览 -> 真实投递）
+
+无需填写任何 API Key 或 Webhook 即可完成前两步验证：
+
+```powershell
+# 阶段 A：离线单元测试（不联网、不发消息）
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# 阶段 B：联网采集与本地预览（结果写入 out/*.txt，不推送企微）
+# - 若 .env 中 GEMINI_API_KEY 为空：仍会联网采集已启用的网站/Feed/晚班数据源，但不向 Gemini 提交内容，仅运行本地简版渲染
+# - 若已填 GEMINI_API_KEY：会向 Gemini 发送官网/公众号/搜狗候选文本及触发阈值的海报图片；
+#   水源社区内容受 shuiyuan_allow_gemini=false 保护，默认仅留在本机直接拼接
+.\.venv\Scripts\python.exe .\digest.py --dry-run --slot noon
+
+# 阶段 C：仅基于已有 SQLite 数据重渲染本地预览（不重新联网抓取）
+.\.venv\Scripts\python.exe .\digest.py --report-only --slot noon
+```
+
+### 3. 可选：部署本地 `we-mp-rss`（公众号采集上游）
+
+本仓库不包含上游 `we-mp-rss` 源码（已在 `.gitignore` 中排除）。如需接入 16 个核心公众号：
+
+1. 直接克隆上游已验证标签（`v1.5.3`）到项目下的 `we-mp-rss/` 目录（启动器同时兼容标准根目录布局 `we-mp-rss/web.py` 与子目录布局 `we-mp-rss/app/web.py`）：
+
+```powershell
+git clone --branch v1.5.3 https://github.com/rachelos/we-mp-rss.git we-mp-rss
+```
+
+2. 按上游说明准备独立的 Python 环境并安装依赖后，**请通过本仓库的安全启动脚本拉起**（不要直接运行上游未修补的 `main.py`——上游 `v1.5.3` 在 Windows 下会硬编码监听 `0.0.0.0` 并打印进程环境变量）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start_we_mp_rss.ps1
+```
+
+   - `start_we_mp_rss.ps1` 通过 [run_we_mp_rss_safe.py](scripts/run_we_mp_rss_safe.py) 启动：不转储环境变量，同时传入 `GATHER.MODEL=weread_mp`；HTTP **默认仅监听回环 `127.0.0.1`**（显式设置 `WERSS_HOST` 可覆盖）；内置 Redis **默认关闭**（如需开启可传 `-RedisEnabled True` 或设 `WERSS_REDIS_ENABLED=True`，且包装器本身**强制仅绑定 `127.0.0.1`**，忽略外部 `REDIS_SERVER_HOST`）。
+   - 自定义路径/端口与配置读取区分：
+     - `digest.py` 会自动加载 `.env` 中的 `WERSS_APP_DIR`、`WERSS_BASE_URL` 与 `WX_FEED_*`（也可通过 `--werss-app-dir` / `--werss-base-url` 覆盖）；其中 `WERSS_BASE_URL` 仅用于告警提示链接，各公众号真实拉取地址由 `WX_FEED_*` 逐条指定。
+     - PowerShell 脚本（`start_we_mp_rss.ps1`、`register_tasks.ps1`）不自动解析 `.env`，而是读取进程环境变量或命令行参数；运行 `register_tasks.ps1` 时在当前 Shell 设置的 `WERSS_APP_DIR` 与 `WERSS_BASE_URL` 会按 Windows 参数规则安全转义并同步持久化到午/晚班与 WeRSS 计划任务中，其余 `WERSS_PYTHON`/`WERSS_HOST`/`WERSS_PORT`/`WERSS_REDIS_ENABLED` 持久化到 WeRSS 任务中。
+   - 关于同步状态等待：官方原版 `we-mp-rss v1.5.3` 仅提供 RSS 读取，默认不生成 `data/sync_state.json`，干净安装后 `digest.py` 会自动跳过等待并直接读取 RSS；仅当在上游采集任务中额外写入 `data/sync_state.json` 时，才会启用休眠补同步等待机制。
+3. 打开 `http://127.0.0.1:8001` 完成授权并订阅目标公众号后，将各公众号的 `/feed/<id>.rss` 地址填入 `.env` 的 `WX_FEED_*`。
+
+### 4. 可选：接入水源社区（晚班只读）
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\get_shuiyuan_key.py
+```
+
+按终端提示完成 Discourse 官方授权并将生成的 `SHUIYUAN_USER_API_KEY` 与 `SHUIYUAN_USER_API_CLIENT_ID` 填入 `.env`。
+
+### 5. 正式推送与定时调度
+
+为防止误发真实群，公开配置 `sources.json` 默认 `"publish_enabled": false`。
+
+```powershell
+# （可选 · 会真实发消息）单独测试企业微信 Webhook 连通性，独立于 publish_enabled 开关
+.\.venv\Scripts\python.exe .\digest.py --send-test
+
+# 正式启用推送：在 .env 中填写 WECOM_WEBHOOK 并设置 PUBLISH_ENABLED=true
+.\.venv\Scripts\python.exe .\digest.py --once --slot auto
+
+# 注册 Windows 定时任务（午班 12:30 / 晚班 20:30；若检测到 we-mp-rss/app/main.py 会一并注册自启）
+powershell -ExecutionPolicy Bypass -File .\scripts\register_tasks.ps1
+
+# 查看推送状态 / 对 pending 记录断点续传 / 人工解除 uncertain 状态
+.\.venv\Scripts\python.exe .\digest.py --delivery-status
+.\.venv\Scripts\python.exe .\digest.py --retry-delivery --date 2026-12-08-evening
+.\.venv\Scripts\python.exe .\digest.py --resolve-delivery submitted --date 2026-12-08-evening
+```
+
+## 效果展示
+
+> 上传至 GitHub 前，可将脱敏后的截图放入 `docs/screenshots/` 并取消下方图片链接注释：
+> - `docs/screenshots/wecom-digest-preview.png`：企业微信/个人微信收到的完整午班或晚班纯文本日报（展示分栏结构与裸可点击链接）
+> - `docs/screenshots/poster-ocr-demo.png`：纯图片海报原文与日报提取出的时间/地点/报名要点对比
+> - `docs/screenshots/cli-and-tests.png`：`--once` 运行日志与 71 项 `unittest` 全部通过截图
+
+## License
+
+本项目基于 [MIT License](LICENSE) 开源。若二次分发时包含上游 `we-mp-rss` 代码，请遵循其上游开源协议与版权声明。
