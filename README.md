@@ -93,7 +93,7 @@ flowchart TD
 ### 1. 安装依赖
 
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/loneranger-dai/sjtu-daily-reader.git
 cd sjtu-daily-reader
 
 python -m venv .venv
@@ -101,7 +101,7 @@ python -m venv .venv
 Copy-Item .env.example .env
 ```
 
-> 仓库内置 Prompt（`campus_digest/report.py`）默认以交大双专业本科生为例，开源复用时可按需修改为你自己的学院与关注重点。
+> 筛选规则与读者画像定义在 `campus_digest/report.py` 中，默认配置为交大本科生示例，可按自己的学院和关注方向直接修改。
 
 ### 2. 分阶段验证（离线 -> 本地 -> 联网预览 -> 真实投递）
 
@@ -163,7 +163,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_we_mp_rss.ps1
 # 正式启用推送：在 .env 中填写 WECOM_WEBHOOK 并设置 PUBLISH_ENABLED=true
 .\.venv\Scripts\python.exe .\digest.py --once --slot auto
 
-# 注册 Windows 定时任务（午班 12:30 / 晚班 20:30；若检测到 we-mp-rss/app/main.py 会一并注册自启）
+# 注册 Windows 定时任务（午班 12:30 / 晚班 20:30；若检测到 we-mp-rss/web.py 或 we-mp-rss/app/web.py 会一并注册自启）
 powershell -ExecutionPolicy Bypass -File .\scripts\register_tasks.ps1
 
 # 查看推送状态 / 对 pending 记录断点续传 / 人工解除 uncertain 状态
@@ -172,12 +172,30 @@ powershell -ExecutionPolicy Bypass -File .\scripts\register_tasks.ps1
 .\.venv\Scripts\python.exe .\digest.py --resolve-delivery submitted --date 2026-12-08-evening
 ```
 
-## 效果展示
+## 输出示例
 
-> 上传至 GitHub 前，可将脱敏后的截图放入 `docs/screenshots/` 并取消下方图片链接注释：
-> - `docs/screenshots/wecom-digest-preview.png`：企业微信/个人微信收到的完整午班或晚班纯文本日报（展示分栏结构与裸可点击链接）
-> - `docs/screenshots/poster-ocr-demo.png`：纯图片海报原文与日报提取出的时间/地点/报名要点对比
-> - `docs/screenshots/cli-and-tests.png`：`--once` 运行日志与 71 项 `unittest` 全部通过截图
+```text
+📡 交大情报雷达 2026-12-08（午班）
+⏰ 12:30 | 午班 · 轻量抢票场 | gemini-4-hydrogen（thinking=medium + 已提取 0 条海报信息）
+
+【⚡ 本轮必看重点】
+1. 本周六（12月12日）举行大学英语四、六级考试，准考证打印开放至12月12日17:00，需携带身份证原件、纸质准考证及配好电池和有线耳机的调频收音机。
+   原文：https://mp.weixin.qq.com/s/...
+
+【🎓 教务与馆务】
+1. 全国大学英语四、六级考试考前温馨提示
+   要点：12月12日在闵行校区举行，四级09:00开考、六级15:00开考，提前半小时入场，听力放完立即收答题卡。
+   上海交通大学教务处：https://mp.weixin.qq.com/s/...
+
+【🚀 机会、讲座与活动】
+1. 2026上海西岸10K赛事志愿者招募
+   要点：12月27日上午西岸穹顶艺术中心，招募50名志愿者，提供接送、餐饮、80元补贴及4个劳动学时，需扫码报名并参加面试。
+   交大源源：https://mp.weixin.qq.com/s/...
+
+【📊 来源覆盖与运行状态】
+• 官网静态抓取：正常 10/10
+• 核心公众号 Feed：正常 16/16
+```
 
 ## License
 
