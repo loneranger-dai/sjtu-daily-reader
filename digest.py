@@ -292,6 +292,17 @@ def parse_args():
     return args
 
 
+def _refresh_deadlines_ics(state: State, now: datetime) -> None:
+    """统一在日报受理/确认后原子刷新 out/deadlines.ics（含空列表清空旧文件）；失败仅告警不重发日报。"""
+    ics_path = ROOT / "out" / "deadlines.ics"
+    try:
+        future_dls = state.future_deadlines(now)
+        export_deadlines_ics(future_dls, ics_path, now=now)
+        logging.info("已刷新日历导出 %s（共 %d 条未来 DDL）", ics_path, len(future_dls))
+    except OSError as exc:
+        logging.warning("导出日历文件失败（%s），下次运行可重试，不影响已推送日报", type(exc).__name__)
+
+
 def attempt(state: State, digest_id: str, webhook_url: str, now: datetime, *, manual_retry: bool = False) -> int:
     if not valid_webhook(webhook_url):
         logging.error("请在 .env 中填写企业微信群机器人 WECOM_WEBHOOK（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...）")
@@ -301,11 +312,13 @@ def attempt(state: State, digest_id: str, webhook_url: str, now: datetime, *, ma
     detail = delivery["detail"] if delivery else ""
     logging.info("%s · %s · %s", digest_id, DELIVERY_LABELS[result], detail)
     if result == "submitted":
+        _refresh_deadlines_ics(state, now)
         return 0
     return 2
 
 
 def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_id: str) -> int:
+    slot_deadline = monotonic() + 900.0
     today = now.date().isoformat()
     slot_cfg = config.get("slots", {}).get(slot, {})
     webhook = os.getenv("WECOM_WEBHOOK", "").strip()
@@ -315,6 +328,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     if existing:
         if existing["status"] == "submitted":
             state.commit_digest_meta(digest_id, now)
+            _refresh_deadlines_ics(state, now)
             logging.info("%s 已受理，本班次跳过重复推送", digest_id)
             return 0
         return attempt(state, digest_id, webhook, now)
@@ -384,6 +398,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
         sogou_leads=sogou_leads,
         shuiyuan_status=shuiyuan_status,
         sogou_status=sogou_status,
+        deadline=slot_deadline,
     )
     if publish and not args.force and not (items or ocr_done or any(meta_seen.values())):
         logging.info("%s 没有可刊发的新内容，保留尚待补识的海报", digest_id)
@@ -398,12 +413,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     logging.info("本地报告 %s", path)
     if not publish:
         return 0
-    rc = attempt(state, digest_id, webhook, now)
-    if rc == 0:
-        future_dls = state.future_deadlines(today)
-        if future_dls and export_deadlines_ics(future_dls, ROOT / "out" / "deadlines.ics"):
-            logging.info("已更新日历导出 %s（共 %d 条未来 DDL）", ROOT / "out" / "deadlines.ics", len(future_dls))
-    return rc
+    return attempt(state, digest_id, webhook, now)
 
 
 def run(args, config: dict, now: datetime, state: State):
@@ -418,6 +428,8 @@ def run(args, config: dict, now: datetime, state: State):
         return 0
     if args.resolve_delivery:
         state.resolve(digest_id, args.resolve_delivery)
+        if args.resolve_delivery == "submitted":
+            _refresh_deadlines_ics(state, now)
         logging.info("%s · 人工核对为%s", digest_id, DELIVERY_LABELS[args.resolve_delivery])
         return 0
     if args.send_test:

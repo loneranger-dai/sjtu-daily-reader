@@ -1,7 +1,9 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 from time import monotonic, sleep
@@ -263,12 +265,17 @@ def _extract_group_deadline_hint(rows: list) -> str:
 
 
 NEWS_RECAP_RE = re.compile(
-    r"顺利举行|圆满落幕|成功举办|顺利召开|圆满结束|调研交流|来我馆|青年学者论坛"
+    r"顺利举行|圆满落幕|成功举办|顺利召开|圆满结束|调研交流|来我馆"
     r"|团日风采|赛后总结|喜报|纪实|光荣榜|名单揭晓|一等奖"
 )
 ACTION_TITLE_RE = re.compile(r"报名|申请|截止|选课|考试|缓考|补考|招募|预约|评教")
+STRONG_EXAM_POSTER_RE = re.compile(r"期末|考试|选课|评教|四六级|缓考|补考")
 POSTER_PRIORITY_RE = re.compile(r"期末|考试|选课|评教|四六级|缓考|补考|截止|报名")
-VACUOUS_NOTE_RE = re.compile(r"^(?:本次|本轮|该)?(?:公示|名单|通知|项目|结果){0,3}(?:中)?(?:暂未涉及|未涉及|不涉及|无相关|暂无|无特别说明|无专属|无机动|无人文).*$")
+VACUOUS_CLAUSE_RE = re.compile(
+    r"^(?:本次|本轮|该)?(?:公示|名单|通知|项目|结果){0,3}(?:中)?(?:暂未涉及|未涉及|不涉及|无相关|暂无|无特别说明|无专属|无机动|无人文).*$"
+)
+EMBEDDED_URL_RE = re.compile(r"(?:https?://|www\.)\S+|\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/\S*)?", re.IGNORECASE)
+TIME_HHMM_RE = re.compile(r"(?<!\d)(\d{1,2})[:：](\d{2})(?!\d)")
 
 DISCOURSE_EMOJI_MAP = {
     "sob": "😭", "joy": "😂", "rofl": "🤣", "cry": "😢", "smile": "😊",
@@ -278,26 +285,98 @@ DISCOURSE_EMOJI_MAP = {
     "rage": "😡", "scream": "😱", "sunglasses": "😎", "ok_hand": "👌",
     "star": "⭐", "sparkles": "✨", "100": "💯", "question": "❓", "warning": "⚠️",
 }
-DISCOURSE_SHORTCODE_RE = re.compile(r":([a-z0-9_+-]{2,24}):", re.IGNORECASE)
+# 必须含至少一个字母或 +1/-1，避免误伤 14:00:30 中的 :00:
+DISCOURSE_SHORTCODE_RE = re.compile(r":((?=[a-z0-9_+-]*[a-z])[a-z0-9_+-]{2,24}|[+-]1):", re.IGNORECASE)
+URL_PROTECT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
 def clean_discourse_emoji(text: str) -> str:
-    """将水源帖子标题中的 Discourse :shortcode: 短代码替换为常见 Emoji 或移除。"""
+    """将水源帖子标题中的 Discourse :shortcode: 短代码替换为常见 Emoji 或移除，同时保护 URL 与时间戳。"""
     if not text or ":" not in text:
         return text
+    protected: list[str] = []
+
+    def _stash_url(match: re.Match) -> str:
+        protected.append(match.group(0))
+        return f"\x00URL{len(protected) - 1}\x00"
+
+    masked = URL_PROTECT_RE.sub(_stash_url, text)
+
     def _repl(match: re.Match) -> str:
         key = match.group(1).lower()
         return DISCOURSE_EMOJI_MAP.get(key, "")
-    return compact(DISCOURSE_SHORTCODE_RE.sub(_repl, text))
+
+    cleaned = DISCOURSE_SHORTCODE_RE.sub(_repl, masked)
+    for idx, orig in enumerate(protected):
+        cleaned = cleaned.replace(f"\x00URL{idx}\x00", orig)
+    return compact(cleaned)
 
 
-def _is_vacuous_note(note: str) -> bool:
-    cleaned = note.strip().rstrip("。！!；;")
-    return not cleaned or bool(VACUOUS_NOTE_RE.match(cleaned))
+def _clean_role_note(note: str) -> str:
+    """按子句过滤“暂未涉及/暂无专属细则”等纯占位话术，保留同句中的有效行动信息。"""
+    raw = sanitize_plain_text(note or "")
+    if not raw:
+        return ""
+    clauses = [c.strip() for c in re.split(r"[。；;，,]+", raw) if c.strip()]
+    kept = [c for c in clauses if not VACUOUS_CLAUSE_RE.match(c.rstrip("。！!；;"))]
+    return "，".join(kept)
 
 
 def _is_pure_recap(title: str) -> bool:
     return bool(NEWS_RECAP_RE.search(title) and not ACTION_TITLE_RE.search(title))
+
+
+def _strip_embedded_urls(text: str) -> str:
+    return compact(EMBEDDED_URL_RE.sub("", text or ""))
+
+
+def _source_evidence_text(rows: list, poster_notes: dict | None = None) -> str:
+    parts = []
+    for r in rows:
+        parts.extend([r.title or "", r.body_text or "", r.excerpt or "", r.event_at or "", r.published_at or ""])
+        for att in r.attachments:
+            parts.append(att.get("name", ""))
+            parts.append(att.get("text", ""))
+        if poster_notes:
+            note = poster_notes.get((r.source_id, r.url), "")
+            if note and not note.startswith("海报细节待补识"):
+                parts.append(note)
+    return "\n".join(parts)
+
+
+def _has_date_evidence(due_date: str, evidence: str, now: datetime | None) -> bool:
+    """确认模型抽取的 YYYY-MM-DD 在原文/附件/海报识图中有对应日期依据，防日期幻觉。"""
+    if not evidence:
+        return False
+    try:
+        dt = datetime.strptime(due_date, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    m, d = dt.month, dt.day
+    patterns = [
+        rf"(?<!\d){dt.year}[-./年\s]0?{m}[-./月\s]0?{d}(?!\d)",
+        rf"(?<!\d)0?{m}[-./]0?{d}(?!\d)",
+        rf"(?<!\d)0?{m}\s*月\s*0?{d}\s*[日号]?",
+    ]
+    if any(re.search(p, evidence) for p in patterns):
+        return True
+    if now is not None:
+        delta = (dt - now.date()).days
+        if delta == 0 and re.search(r"今[天日]|当日", evidence):
+            return True
+        if delta == 1 and re.search(r"明[天日]|次日", evidence):
+            return True
+    return False
+
+
+def _has_time_evidence(hh: int, mm: int, evidence: str) -> bool:
+    if not evidence:
+        return False
+    if re.search(rf"(?<!\d)0?{hh}[:：]{mm:02d}(?!\d)", evidence):
+        return True
+    if mm == 0 and re.search(rf"(?<!\d)0?{hh}\s*[时点](?!\d)", evidence):
+        return True
+    return False
 
 
 def _format_deadlines_block(deadlines: list[dict]) -> list[str]:
@@ -306,35 +385,63 @@ def _format_deadlines_block(deadlines: list[dict]) -> list[str]:
     lines = ["【⏳ 近期 DDL 倒计时】"]
     for idx, d in enumerate(deadlines[:5], 1):
         days = int(d.get("days_left", 0))
-        tag = "今天" if days <= 0 else (f"明天" if days == 1 else f"剩{days}天")
-        disp = sanitize_plain_text(str(d.get("due_display") or d.get("due_date") or ""))
-        title = sanitize_plain_text(str(d.get("title") or ""))
+        tag = "今天" if days <= 0 else ("明天" if days == 1 else f"剩{days}天")
+        disp = _strip_embedded_urls(sanitize_plain_text(str(d.get("due_display") or d.get("due_date") or "")))
+        title = _strip_embedded_urls(sanitize_plain_text(str(d.get("title") or "")))
+        if not title:
+            continue
         lines.append(f"{idx}. {tag} · {title}（{disp}）")
-    return lines
+        if d.get("url"):
+            lines.append(f"   原文：{d['url']}")
+    return lines if len(lines) > 1 else []
 
 
-def export_deadlines_ics(deadlines: list[dict], path) -> bool:
-    """将未来截止/考试事项导出为标准 RFC 5545 .ics 日历文件（零额外依赖）。"""
-    if not deadlines:
-        return False
+def _fold_ics_line(line: str, limit: int = 75) -> str:
+    """RFC 5545 Section 3.1: 按 UTF-8 字节长度 <= 75 折行，续行以 CRLF + 单空格开头。"""
+    raw = line.encode("utf-8")
+    if len(raw) <= limit:
+        return line
+    chunks: list[str] = []
+    cur = ""
+    cur_bytes = 0
+    max_bytes = limit
+    for ch in line:
+        b = len(ch.encode("utf-8"))
+        if cur and cur_bytes + b > max_bytes:
+            chunks.append(cur)
+            cur = " " + ch
+            cur_bytes = 1 + b
+            max_bytes = limit
+        else:
+            cur += ch
+            cur_bytes += b
+    if cur:
+        chunks.append(cur)
+    return "\r\n".join(chunks)
 
+
+def export_deadlines_ics(deadlines: list[dict], path: Path, *, now: datetime | None = None) -> bool:
+    """将未来截止/考试事项原子导出为严格符合 RFC 5545 的 .ics 日历文件（零额外依赖）。"""
     def _ics_escape(val: str) -> str:
         return (
             val.replace("\\", "\\\\")
-            .replace("\r\n", "\\n")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
             .replace("\n", "\\n")
             .replace(";", "\\;")
             .replace(",", "\\,")
         )
 
+    dtstamp = (now.astimezone(timezone.utc) if now and now.tzinfo else datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
         "PRODID:-//SJTU Daily Reader//Campus Deadlines//ZH",
         "CALSCALE:GREGORIAN",
         "X-WR-CALNAME:交大情报雷达 DDL",
+        "X-WR-TIMEZONE:Asia/Shanghai",
     ]
-    for d in deadlines:
+    for d in deadlines or []:
         due = str(d.get("due_date") or "").strip()
         if len(due) != 10:
             continue
@@ -342,22 +449,39 @@ def export_deadlines_ics(deadlines: list[dict], path) -> bool:
             dt = datetime.strptime(due, "%Y-%m-%d").date()
         except ValueError:
             continue
-        next_day = dt + timedelta(days=1)
-        title = str(d.get("title") or "").strip()
-        disp = str(d.get("due_display") or due).strip()
+        title = _strip_embedded_urls(str(d.get("title") or "").strip())
+        if not title:
+            continue
+        disp = _strip_embedded_urls(str(d.get("due_display") or due).strip()) or due
         src = str(d.get("source_name") or "").strip()
         url = str(d.get("url") or "").strip()
-        uid = re.sub(r"[^a-zA-Z0-9_-]", "-", f"{due}-{title}")[:64] + "@sjtu-daily-reader"
+        stable_seed = str(d.get("deadline_key") or "").strip() or f"{src}::{url or title}::{due}"
+        uid = hashlib.sha256(stable_seed.encode("utf-8")).hexdigest()[:24] + "@sjtu-daily-reader"
+
         desc_parts = [f"时间：{disp}"]
         if src:
             desc_parts.append(f"来源：{src}")
         if url:
             desc_parts.append(f"原文：{url}")
+
+        m_time = TIME_HHMM_RE.search(disp)
+        hh = int(m_time.group(1)) if m_time else -1
+        mm = int(m_time.group(2)) if m_time else -1
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            ts = f"{dt:%Y%m%d}T{hh:02d}{mm:02d}00"
+            dtstart_line = f"DTSTART;TZID=Asia/Shanghai:{ts}"
+            dtend_line = f"DTEND;TZID=Asia/Shanghai:{ts}"
+        else:
+            next_day = dt + timedelta(days=1)
+            dtstart_line = f"DTSTART;VALUE=DATE:{dt:%Y%m%d}"
+            dtend_line = f"DTEND;VALUE=DATE:{next_day:%Y%m%d}"
+
         lines.extend([
             "BEGIN:VEVENT",
             f"UID:{uid}",
-            f"DTSTART;VALUE=DATE:{dt:%Y%m%d}",
-            f"DTEND;VALUE=DATE:{next_day:%Y%m%d}",
+            f"DTSTAMP:{dtstamp}",
+            dtstart_line,
+            dtend_line,
             f"SUMMARY:{_ics_escape(title)}",
             f"DESCRIPTION:{_ics_escape(' | '.join(desc_parts))}",
             "BEGIN:VALARM",
@@ -368,14 +492,21 @@ def export_deadlines_ics(deadlines: list[dict], path) -> bool:
             "END:VEVENT",
         ])
     lines.append("END:VCALENDAR")
+    folded = [_fold_ics_line(line) for line in lines]
+    payload = ("\r\n".join(folded) + "\r\n").encode("utf-8")
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(payload)
+    os.replace(tmp, path)
     return True
 
 
 def _is_protected_group(rows: list, sources: dict) -> bool:
     """对标题、正文、摘要与附件文本统一检查教务/人文归属与补考/缓考/截止等保护词，防止模型误丢；
     但不强行保护纯新闻回顾与无行动要求的旧公示，避免人文板块臃肿。"""
+    if rows and all(_is_pure_recap(item.title) for item in rows):
+        return False
     for item in rows:
         cat = sources.get(item.source_id, {}).get("category", "")
         if _is_pure_recap(item.title):
@@ -467,6 +598,7 @@ def _render_structured_ai_digest(
     sogou_leads: list[dict],
     shuiyuan_allowed_ai: bool,
     poster_notes: dict | None = None,
+    now: datetime | None = None,
 ) -> tuple[str, list, dict]:
     """由 Python 确定性渲染纯文本并注入原始 URL；强制保护关键条目不被模型误丢，仅对实际输出链接或允许丢弃的条目记账。"""
     required_keys = ("highlights", "academic", "activities", "humanities", "dropped_ids")
@@ -498,11 +630,21 @@ def _render_structured_ai_digest(
                 published_group_ids.add(gid)
         return result
 
-    section_entries: dict[str, list[dict]] = {
-        key: [e for e in (parsed.get(key) or []) if isinstance(e, dict) and e.get("title")
-              and any(type(gid) is int and gid in group_map for gid in e.get("item_ids") or [])]
-        for key in ("academic", "activities", "humanities")
-    }
+    section_entries: dict[str, list[dict]] = {}
+    for key in ("academic", "activities", "humanities"):
+        kept_entries = []
+        for e in (parsed.get(key) or []):
+            if not (isinstance(e, dict) and e.get("title")):
+                continue
+            valid_gids = [gid for gid in (e.get("item_ids") or []) if type(gid) is int and gid in group_map]
+            if not valid_gids:
+                continue
+            if all(all(_is_pure_recap(r.title) for r in group_map[gid]) for gid in valid_gids):
+                for gid in valid_gids:
+                    dropped_group_ids.add(gid)
+                continue
+            kept_entries.append(e)
+        section_entries[key] = kept_entries
     referenced_in_sections: set[int] = set()
     for entries in section_entries.values():
         for entry in entries:
@@ -568,15 +710,15 @@ def _render_structured_ai_digest(
             for idx, entry in enumerate(entries, 1):
                 title = sanitize_plain_text(str(entry.get("title", "")))
                 summary = sanitize_plain_text(str(entry.get("summary", "")))
-                me_note = sanitize_plain_text(str(entry.get("me_note") or ""))
-                shss_note = sanitize_plain_text(str(entry.get("shss_note") or ""))
+                me_note = _clean_role_note(str(entry.get("me_note") or ""))
+                shss_note = _clean_role_note(str(entry.get("shss_note") or ""))
                 urls = urls_for_ids(entry.get("item_ids") or [], mark_published=True)
                 lines.append(f"{idx}. {title}")
                 if summary:
                     lines.append(f"   要点：{summary}")
-                if me_note and not _is_vacuous_note(me_note):
+                if me_note:
                     lines.append(f"   机动：{me_note}")
-                if shss_note and not _is_vacuous_note(shss_note):
+                if shss_note:
                     lines.append(f"   人文：{shss_note}")
                 for src_name, u in urls:
                     for note in notes_by_url.get(u, ()):
@@ -633,7 +775,7 @@ def _render_structured_ai_digest(
         if not isinstance(dl, dict):
             continue
         iid = dl.get("item_id")
-        title = sanitize_plain_text(str(dl.get("title") or ""))
+        title = _strip_embedded_urls(sanitize_plain_text(str(dl.get("title") or "")))
         due_date = str(dl.get("due_date") or "").strip()
         if type(iid) is not int or iid not in group_map or not title or len(due_date) != 10:
             continue
@@ -641,13 +783,25 @@ def _render_structured_ai_digest(
             datetime.strptime(due_date, "%Y-%m-%d")
         except ValueError:
             continue
-        primary = group_map[iid][0]
+        rows = group_map[iid]
+        evidence = _source_evidence_text(rows, poster_notes)
+        if not _has_date_evidence(due_date, evidence, now):
+            continue
+        due_display = _strip_embedded_urls(sanitize_plain_text(str(dl.get("due_display") or due_date))) or due_date
+        m_time = TIME_HHMM_RE.search(due_display)
+        if m_time:
+            hh, mm = int(m_time.group(1)), int(m_time.group(2))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59 and _has_time_evidence(hh, mm, evidence)):
+                due_display = due_date
+        primary = rows[0]
+        src_name = sources.get(primary.source_id, {}).get("name", primary.source_id)
         extracted_deadlines.append({
+            "deadline_key": f"{src_name}::{primary.url}" if primary.url else f"{src_name}::{title}",
             "title": title[:60],
             "due_date": due_date,
-            "due_display": sanitize_plain_text(str(dl.get("due_display") or due_date))[:30],
+            "due_display": due_display[:30],
             "url": primary.url,
-            "source_name": sources.get(primary.source_id, {}).get("name", primary.source_id),
+            "source_name": src_name,
         })
 
     accounted = published_group_ids | dropped_group_ids
@@ -666,6 +820,7 @@ def build_gemini_digest(
     *,
     reported: set | None = None,
     pending: set | None = None,
+    deadline: float | None = None,
 ) -> tuple[str | None, list | None, dict | None, list, list, str]:
     """返回 (text, included_items, meta_seen, ocr_done_items, ocr_pending_items, status)。"""
     if not config.get("gemini_enabled", True):
@@ -767,6 +922,7 @@ def build_gemini_digest(
 
         poster_jobs.sort(
             key=lambda pair: (
+                not bool(STRONG_EXAM_POSTER_RE.search(pair[1].title)),
                 sources.get(pair[1].source_id, {}).get("category") != "教务和馆务",
                 not bool(POSTER_PRIORITY_RE.search(pair[1].title)),
                 pair[0],
@@ -776,6 +932,8 @@ def build_gemini_digest(
         total_img_bytes = 0
         sent_posters = {}
         for poster_id, (idx, row) in enumerate(poster_jobs, 1):
+            if deadline is not None and monotonic() >= deadline - 120.0:
+                break
             if poster_count >= max_total_imgs or total_img_bytes >= 8_000_000:
                 break
             budget = min(max_per_item, max_total_imgs - poster_count)
@@ -798,12 +956,20 @@ def build_gemini_digest(
             response_json_schema=GEMINI_DIGEST_SCHEMA,
             temperature=0.2,
         )
-        _wait_local_proxy_ready(max_wait=15.0)
+        proxy_wait = 15.0 if deadline is None else max(0.0, min(15.0, deadline - monotonic() - 60.0))
+        if proxy_wait > 0:
+            _wait_local_proxy_ready(max_wait=proxy_wait)
         response = None
         retry_delays = (10, 20, 30)
         for attempt_idx in range(len(retry_delays) + 1):
+            if deadline is not None and monotonic() >= deadline - 25.0:
+                raise TimeoutError("整轮运行预算不足，停止 Gemini 重试以保障投递")
+            req_timeout_ms = 90_000
+            if deadline is not None:
+                rem_ms = int(max(15.0, min(90.0, deadline - monotonic() - 20.0)) * 1000)
+                req_timeout_ms = rem_ms
             try:
-                with genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=90_000)) as client:
+                with genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=req_timeout_ms)) as client:
                     response = client.models.generate_content(
                         model=model,
                         contents=contents,
@@ -814,6 +980,8 @@ def build_gemini_digest(
                 err_name = type(exc).__name__
                 if err_name in TRANSIENT_GEMINI_ERRORS and attempt_idx < len(retry_delays):
                     wait_sec = retry_delays[attempt_idx]
+                    if deadline is not None and monotonic() + wait_sec + 30.0 >= deadline:
+                        raise
                     logging.warning("Gemini 连接异常（%s），%d 秒后重试第 %d 次", err_name, wait_sec, attempt_idx + 1)
                     sleep(wait_sec)
                     continue
@@ -835,7 +1003,7 @@ def build_gemini_digest(
                         if (r.source_id, r.url) in facts else "海报细节待补识")
                         for gid, r in poster_jobs if gid in group_map}
         rendered_text, included_items, meta_seen = _render_structured_ai_digest(
-            parsed, group_map, sources, shuiyuan_topics, sogou_leads, shuiyuan_allowed_ai, poster_notes
+            parsed, group_map, sources, shuiyuan_topics, sogou_leads, shuiyuan_allowed_ai, poster_notes, now=now
         )
         if not rendered_text:
             raise ValueError("Gemini 渲染结果为空")
@@ -863,7 +1031,8 @@ def _render_local_fallback(
     published_sy_ids: list[str] = []
     published_sg_keys: list[str] = []
 
-    ranked = sorted(groups, key=lambda g: (
+    filtered_groups = [g for g in groups if not all(_is_pure_recap(r.title) for r in g[0])]
+    ranked = sorted(filtered_groups, key=lambda g: (
         not bool(STRICT_DEADLINE_RE.search(_extract_group_deadline_hint(g[0]))),
         not _is_protected_group(g[0], sources),
     ))
@@ -950,6 +1119,7 @@ def render(
     sogou_leads: list[dict] | None = None,
     shuiyuan_status: str = "",
     sogou_status: str = "",
+    deadline: float | None = None,
 ) -> tuple[str, str, list, dict, list, list]:
     """返回 (title, text, included_items, meta_seen, poster_pending_to_mark, poster_ocr_done)。"""
     shuiyuan_topics = shuiyuan_topics or []
@@ -966,7 +1136,8 @@ def render(
     pending = {(r.source_id, r.url) for rows, _ in groups for r in rows if state.is_poster_pending(r)}
     if use_model:
         ai_body, ai_included, ai_meta, ocr_done, ocr_pending, model_status = build_gemini_digest(
-            groups, config, now, slot, shuiyuan_topics, sogou_leads, reported=reported, pending=pending
+            groups, config, now, slot, shuiyuan_topics, sogou_leads,
+            reported=reported, pending=pending, deadline=deadline,
         )
 
     lines = [title, f"⏰ {now:%H:%M} | {slot_label} | {model_status}"]
@@ -982,10 +1153,9 @@ def render(
         )
         ocr_done = []
 
-    today_str = now.date().isoformat()
     upcoming_map = {}
     if hasattr(state, "upcoming_deadlines"):
-        for d in state.upcoming_deadlines(today_str, window_days=7, limit=5):
+        for d in state.upcoming_deadlines(now, window_days=7, limit=10):
             upcoming_map[d["deadline_key"]] = d
     for d in (meta_seen.get("deadlines") or []):
         due = str(d.get("due_date") or "")
@@ -994,8 +1164,12 @@ def render(
                 days_left = (datetime.strptime(due, "%Y-%m-%d").date() - now.date()).days
             except ValueError:
                 continue
+            disp = str(d.get("due_display") or due)
+            m_t = TIME_HHMM_RE.search(disp)
+            if days_left == 0 and m_t and (int(m_t.group(1)), int(m_t.group(2))) < (now.hour, now.minute):
+                continue
             if 0 <= days_left <= 7:
-                key = f"{due}::{d['title']}"
+                key = str(d.get("deadline_key") or f"{d.get('source_name', '')}::{d.get('url') or d['title']}")
                 upcoming_map[key] = {**d, "deadline_key": key, "days_left": days_left}
     upcoming_sorted = sorted(upcoming_map.values(), key=lambda x: (x["due_date"], x["title"]))[:5]
     if upcoming_sorted:

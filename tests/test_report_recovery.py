@@ -156,73 +156,117 @@ class ReportRecoveryTests(unittest.TestCase):
         self.assertEqual(len(seen["sogou"]), 1)
 
     def test_pure_recap_filter_blocks_tuanri_and_summary_but_keeps_action(self):
+        from dataclasses import replace
         from campus_digest.report import _is_pure_recap
         self.assertTrue(_is_pure_recap("团日风采 | 机动2612班“砺行计划”联合团日"))
         self.assertTrue(_is_pure_recap("2026年度“致远杯”赛后总结"))
         self.assertTrue(_is_pure_recap("交大新一届“三好学生标兵”名单揭晓！"))
         self.assertFalse(_is_pure_recap("一等奖等你拿！2026科创大赛报名通知"))
+        self.assertFalse(_is_pure_recap("青年学者论坛邀请函"))
+        # 本地简版也应过滤纯回顾（即使正文含旧截止日期）
+        recap = replace(self.poster, title="团日风采 | 联合团日", url="https://example.org/recap", body_text="回顾：11月20日报名截止")
+        lines, included, *_ = _render_local_fallback([([recap], False)], {"act": SOURCE}, [], [])
+        self.assertNotIn(recap.url, "\n".join(lines))
+        self.assertEqual(included, [])
 
     def test_vacuous_notes_suppressed_and_discourse_emoji_cleaned(self):
         from campus_digest.report import clean_discourse_emoji
         self.assertEqual(clean_discourse_emoji("怎么和商科女聊天呀:sob: :unknown_xyz:"), "怎么和商科女聊天呀😭")
+        self.assertEqual(clean_discourse_emoji("开考时间 14:00:30 链接 https://example.org/:sob:/a"), "开考时间 14:00:30 链接 https://example.org/:sob:/a")
         self.generate.return_value.text = json.dumps({
             "highlights": [],
             "academic": [{
                 "item_ids": [1],
                 "title": "奖学金公示",
                 "summary": "公示期三天",
-                "me_note": "机动学院入选4人",
+                "me_note": "暂无机动专属细则，报名截止17:00",
                 "shss_note": "本次公示名单中暂未涉及人文学院同学",
             }],
             "activities": [], "humanities": [], "dropped_ids": [], "poster_reads": [],
         })
-        sy = [{"id": 999, "title": "好难过:sob:", "like_count": 10, "posts_count": 5, "url": "https://shuiyuan.sjtu.edu.cn/t/topic/999"}]
+        sy = [{"id": 999, "title": "好难过:sob: 14:00:30", "like_count": 10, "posts_count": 5, "url": "https://shuiyuan.sjtu.edu.cn/t/topic/999"}]
         _, body, *_ = render(self.state, CONFIG, NOW, use_model=True, shuiyuan_topics=sy)
-        self.assertIn("机动：机动学院入选4人", body)
+        self.assertIn("机动：报名截止17:00", body)
+        self.assertNotIn("暂无机动专属细则", body)
         self.assertNotIn("暂未涉及人文学院", body)
-        self.assertIn("好难过😭", body)
+        self.assertIn("好难过😭 14:00:30", body)
         self.assertNotIn(":sob:", body)
 
-    def test_deadlines_countdown_persistence_and_ics_export(self):
+    def test_deadlines_countdown_persistence_grounding_and_rfc5545_ics(self):
+        import tempfile
+        from dataclasses import replace
         from campus_digest.report import export_deadlines_ics
+
         self.state.upsert_deadlines([
             {"title": "已过期考试", "due_date": "2026-12-04", "due_display": "12/04", "url": "https://example.org/old", "source_name": "教务处"},
-            {"title": "四六级考试", "due_date": "2026-12-08", "due_display": "12/08 09:00", "url": "https://example.org/cet", "source_name": "教务处"},
-            {"title": "春季选课试选", "due_date": "2026-12-20", "due_display": "12/20 13:00", "url": "https://example.org/course", "source_name": "机动教务办"},
+            {"title": "大学考试", "due_date": "2026-12-08", "due_display": "12/08 17:00", "url": "https://example.org/cet", "source_name": "教务处"},
+            {"title": "选课报名", "due_date": "2026-12-08", "due_display": "12/08", "url": "https://example.org/course", "source_name": "机动教务办"},
         ], NOW)
-        upcoming = self.state.upcoming_deadlines("2026-12-06", window_days=7)
-        self.assertEqual([d["title"] for d in upcoming], ["四六级考试"])
+        # 同一原文延期后应覆盖旧日期而非并存两条
+        self.state.upsert_deadlines([
+            {"title": "选课报名（延期）", "due_date": "2026-12-09", "due_display": "12/09", "url": "https://example.org/course", "source_name": "机动教务办"},
+        ], NOW)
+        upcoming = self.state.upcoming_deadlines(NOW, window_days=7)
+        self.assertEqual([d["title"] for d in upcoming], ["大学考试", "选课报名（延期）"])
         self.assertEqual(upcoming[0]["days_left"], 2)
 
+        # 带时刻的当天事项过期后不再展示
+        later = NOW.replace(hour=18, minute=0)
+        self.state.upsert_deadlines([
+            {"title": "上午截止", "due_date": "2026-12-06", "due_display": "12/06 09:00", "url": "https://example.org/am", "source_name": "教务处"},
+        ], NOW)
+        self.assertNotIn("上午截止", [d["title"] for d in self.state.upcoming_deadlines(later, window_days=7)])
+
+        # 模型在 DDL 标题偷带非原文链接应被剥离，无日期依据的幻觉 DDL 应被丢弃
+        dated = replace(self.poster, url="https://example.org/real", body_text="报名截止 2026年12月6日 17:00")
+        self.state.record("act", NOW, "ok", "", [dated])
         self.generate.return_value.text = json.dumps({
             "highlights": [], "academic": [], "activities": [], "humanities": [],
-            "dropped_ids": [1], "poster_reads": [],
-            "deadlines": [{"item_id": 1, "title": "今日截止报名", "due_date": "2026-12-06", "due_display": "12/06 17:00"}],
+            "dropped_ids": [1, 2], "poster_reads": [],
+            "deadlines": [
+                {"item_id": 1, "title": "今日截止 https://evil.example/x", "due_date": "2026-12-06", "due_display": "12/06 17:00"},
+                {"item_id": 1, "title": "无依据日期", "due_date": "2026-12-11", "due_display": "12/11"},
+            ],
         })
         _, body, _, seen, *_ = render(self.state, CONFIG, NOW, use_model=True)
         self.assertIn("【⏳ 近期 DDL 倒计时】", body)
-        self.assertIn("今天 · 今日截止报名（12/06 17:00）", body)
-        self.assertIn("剩2天 · 四六级考试（12/08 09:00）", body)
+        self.assertIn("今天 · 今日截止（12/06 17:00）", body)
+        self.assertNotIn("evil.example", body)
+        self.assertNotIn("无依据日期", body)
         self.assertEqual(len(seen["deadlines"]), 1)
 
-        import tempfile
         with tempfile.TemporaryDirectory() as td:
             ics_path = Path(td) / "deadlines.ics"
-            self.assertTrue(export_deadlines_ics(self.state.future_deadlines("2026-12-06"), ics_path))
-            ics_text = ics_path.read_text(encoding="utf-8")
-        self.assertIn("BEGIN:VCALENDAR", ics_text)
-        self.assertIn("SUMMARY:四六级考试", ics_text)
-        self.assertIn("SUMMARY:春季选课试选", ics_text)
-        self.assertNotIn("已过期考试", ics_text)
-        self.assertIn("TRIGGER:-P1D", ics_text)
+            # 同一天两个等长中文标题应生成不同 UID，且严格 CRLF、含 DTSTAMP、带时刻用 TZID、折行 <=75B
+            sample_dls = [
+                {"deadline_key": "a::1", "title": "大学考试", "due_date": "2026-12-08", "due_display": "12/08 17:00", "url": "https://example.org/1", "source_name": "教务处"},
+                {"deadline_key": "b::2", "title": "选课报名", "due_date": "2026-12-08", "due_display": "12/08", "url": "https://example.org/2", "source_name": "机动教务办"},
+            ]
+            self.assertTrue(export_deadlines_ics(sample_dls, ics_path, now=NOW))
+            raw = ics_path.read_bytes()
+            self.assertNotIn(b"\r\r\n", raw)
+            self.assertIn(b"\r\n", raw)
+            for line_b in raw.split(b"\r\n"):
+                self.assertLessEqual(len(line_b), 75)
+            ics_text = raw.decode("utf-8").replace("\r\n ", "")
+            uids = [l for l in ics_text.splitlines() if l.startswith("UID:")]
+            self.assertEqual(len(set(uids)), 2)
+            self.assertIn("DTSTAMP:", ics_text)
+            self.assertIn("DTSTART;TZID=Asia/Shanghai:20261208T170000", ics_text)
+            self.assertIn("DTSTART;VALUE=DATE:20261208", ics_text)
+            self.assertIn("DTEND;VALUE=DATE:20261209", ics_text)
+            # 空列表应刷新为空日历，不留旧事件
+            self.assertTrue(export_deadlines_ics([], ics_path, now=NOW))
+            self.assertNotIn("BEGIN:VEVENT", ics_path.read_text(encoding="utf-8"))
 
-    def test_academic_exam_posters_prioritized_in_budget(self):
+    def test_academic_exam_posters_prioritized_over_library_and_signup(self):
         from dataclasses import replace
         from campus_digest.report import build_gemini_digest
-        acad_src = {"id": "jwc", "name": "教务处", "category": "教务和馆务"}
+        acad_src = {"id": "jwc", "name": "图书馆", "category": "教务和馆务"}
         cfg = {**CONFIG, "websites": [SOURCE, acad_src], "max_total_poster_images": 1, "max_poster_images_per_item": 1}
-        act_item = replace(self.poster, source_id="act", title="社团普通招新", url="https://example.org/act1", images=["https://example.org/act.png"])
-        exam_item = replace(self.poster, source_id="jwc", title="2026秋季学期期末考试安排", url="https://example.org/exam", images=["https://example.org/exam.png"])
+        lib_item = replace(self.poster, source_id="jwc", title="图书馆开放海报", url="https://example.org/lib", images=["https://example.org/lib.png"])
+        signup_item = replace(self.poster, source_id="act", title="摄影活动报名", url="https://example.org/signup", images=["https://example.org/signup.png"])
+        exam_item = replace(self.poster, source_id="act", title="期末考试时间安排", url="https://example.org/exam", images=["https://example.org/exam.png"])
         downloaded_urls = []
 
         def fake_dl(imgs, **kw):
@@ -231,8 +275,8 @@ class ReportRecoveryTests(unittest.TestCase):
 
         self.generate.return_value.text = json.dumps({
             "highlights": [], "academic": [], "activities": [], "humanities": [],
-            "dropped_ids": [1, 2], "poster_reads": [],
+            "dropped_ids": [1, 2, 3], "poster_reads": [],
         })
         with patch("campus_digest.report.download_poster_images", side_effect=fake_dl):
-            build_gemini_digest([([act_item], False), ([exam_item], False)], cfg, NOW, "noon", [], [])
+            build_gemini_digest([([lib_item], False), ([signup_item], False), ([exam_item], False)], cfg, NOW, "noon", [], [])
         self.assertEqual(downloaded_urls, ["https://example.org/exam.png"])

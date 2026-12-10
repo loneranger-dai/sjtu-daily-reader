@@ -378,7 +378,7 @@ class State:
         meta = json.loads(row["meta_json"])
         for kind, keys in meta.items():
             if kind == "deadlines" and isinstance(keys, list) and keys:
-                self.upsert_deadlines(keys, now)
+                self._upsert_deadlines_in_tx(keys, now)
             elif isinstance(keys, list) and keys:
                 self.db.executemany(
                     "INSERT OR IGNORE INTO seen_meta VALUES (?, ?, ?)",
@@ -432,50 +432,76 @@ class State:
             (item.source_id, item.url, item.hash),
         ).fetchone() is not None
 
-    def upsert_deadlines(self, entries: list[dict], now: datetime) -> int:
+    def _upsert_deadlines_in_tx(self, entries: list[dict], now: datetime) -> int:
         if not entries:
             return 0
         saved = 0
-        with self.db:
-            for entry in entries:
-                title = str(entry.get("title") or "").strip()
-                due_date = str(entry.get("due_date") or "").strip()
-                if not title or len(due_date) != 10:
-                    continue
-                try:
-                    datetime.strptime(due_date, "%Y-%m-%d")
-                except ValueError:
-                    continue
-                due_display = str(entry.get("due_display") or due_date).strip()
-                url = str(entry.get("url") or "").strip()
-                source_name = str(entry.get("source_name") or "").strip()
-                key = f"{due_date}::{title}"
-                self.db.execute(
-                    """INSERT INTO deadlines(deadline_key, title, due_date, due_display, url, source_name, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(deadline_key) DO UPDATE SET
-                         due_display=excluded.due_display,
-                         url=CASE WHEN excluded.url != '' THEN excluded.url ELSE deadlines.url END,
-                         source_name=CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE deadlines.source_name END,
-                         updated_at=excluded.updated_at""",
-                    (key, title, due_date, due_display, url, source_name, now.isoformat()),
-                )
-                saved += 1
+        for entry in entries:
+            title = str(entry.get("title") or "").strip()
+            due_date = str(entry.get("due_date") or "").strip()
+            if not title or len(due_date) != 10:
+                continue
+            try:
+                datetime.strptime(due_date, "%Y-%m-%d")
+            except ValueError:
+                continue
+            due_display = str(entry.get("due_display") or due_date).strip()
+            url = str(entry.get("url") or "").strip()
+            source_name = str(entry.get("source_name") or "").strip()
+            # 稳定标识：优先按 (来源, 原文URL)，同一通知延期/改名时覆盖旧日期而非并存重复项
+            key = str(entry.get("deadline_key") or "").strip() or (
+                f"{source_name}::{url}" if url else f"{source_name}::{title}"
+            )
+            self.db.execute(
+                """INSERT INTO deadlines(deadline_key, title, due_date, due_display, url, source_name, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(deadline_key) DO UPDATE SET
+                     title=excluded.title,
+                     due_date=excluded.due_date,
+                     due_display=excluded.due_display,
+                     url=CASE WHEN excluded.url != '' THEN excluded.url ELSE deadlines.url END,
+                     source_name=CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE deadlines.source_name END,
+                     updated_at=excluded.updated_at""",
+                (key, title, due_date, due_display, url, source_name, now.isoformat()),
+            )
+            saved += 1
         return saved
 
-    def upcoming_deadlines(self, today: str, *, window_days: int = 7, limit: int = 5) -> list[dict]:
-        base = datetime.strptime(today, "%Y-%m-%d").date()
+    def upsert_deadlines(self, entries: list[dict], now: datetime) -> int:
+        if not entries:
+            return 0
+        with self.db:
+            return self._upsert_deadlines_in_tx(entries, now)
+
+    @staticmethod
+    def _is_expired_same_day(due_date: str, due_display: str, now_dt: datetime | None) -> bool:
+        if now_dt is None or due_date != now_dt.date().isoformat():
+            return False
+        import re as _re
+        m = _re.search(r"(?<!\d)(\d{1,2})[:：](\d{2})(?!\d)", due_display or "")
+        if not m:
+            return False
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return False
+        return (hh, mm) < (now_dt.hour, now_dt.minute)
+
+    def upcoming_deadlines(self, today: str | datetime, *, window_days: int = 7, limit: int = 5) -> list[dict]:
+        now_dt = today if isinstance(today, datetime) else None
+        today_str = now_dt.date().isoformat() if now_dt else str(today)
+        base = datetime.strptime(today_str, "%Y-%m-%d").date()
         end = (base + timedelta(days=window_days)).isoformat()
         rows = self.db.execute(
             """SELECT deadline_key, title, due_date, due_display, url, source_name
                FROM deadlines
                WHERE due_date >= ? AND due_date <= ?
-               ORDER BY due_date ASC, title ASC
-               LIMIT ?""",
-            (today, end, limit),
+               ORDER BY due_date ASC, title ASC""",
+            (today_str, end),
         ).fetchall()
         result = []
         for row in rows:
+            if self._is_expired_same_day(row["due_date"], row["due_display"], now_dt):
+                continue
             due = datetime.strptime(row["due_date"], "%Y-%m-%d").date()
             result.append({
                 "deadline_key": row["deadline_key"],
@@ -486,18 +512,28 @@ class State:
                 "source_name": row["source_name"],
                 "days_left": (due - base).days,
             })
+            if len(result) >= limit:
+                break
         return result
 
-    def future_deadlines(self, today: str, *, limit: int = 50) -> list[dict]:
+    def future_deadlines(self, today: str | datetime, *, limit: int = 50) -> list[dict]:
+        now_dt = today if isinstance(today, datetime) else None
+        today_str = now_dt.date().isoformat() if now_dt else str(today)
         rows = self.db.execute(
             """SELECT deadline_key, title, due_date, due_display, url, source_name
                FROM deadlines
                WHERE due_date >= ?
-               ORDER BY due_date ASC, title ASC
-               LIMIT ?""",
-            (today, limit),
+               ORDER BY due_date ASC, title ASC""",
+            (today_str,),
         ).fetchall()
-        return [dict(row) for row in rows]
+        out = []
+        for row in rows:
+            if self._is_expired_same_day(row["due_date"], row["due_display"], now_dt):
+                continue
+            out.append(dict(row))
+            if len(out) >= limit:
+                break
+        return out
 
     def delivery(self, digest_id: str):
         return self.db.execute(
