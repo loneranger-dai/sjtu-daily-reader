@@ -1,13 +1,18 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 import os
+import socket
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import digest
 import requests
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.response import HTTPResponse
+
 from campus_digest import collect
 from campus_digest.state import State
 from campus_digest.types import Item
@@ -28,6 +33,78 @@ def page(index, date="2026-12-06", more=True):
 
 def detail(item, source):
     return replace(item, body_text="内容", detail_status="已取正文")
+
+
+def dns_answer(address, port=443):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    endpoint = (address, port, 0, 0) if family == socket.AF_INET6 else (address, port)
+    return (family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", endpoint)
+
+
+def http_response(status=200, body=b"", **headers):
+    return HTTPResponse(status=status, body=BytesIO(body), headers=headers, preload_content=False)
+
+
+class PosterNetworkTests(unittest.TestCase):
+    def test_poster_rejects_nonpublic_dns_answers_before_http(self):
+        for address in ("127.0.0.1", "10.0.0.1", "169.254.1.1", "224.0.0.1", "::1", "::ffff:127.0.0.1"):
+            with self.subTest(address=address), \
+                    patch("socket.getaddrinfo", return_value=[dns_answer("8.8.8.8"), dns_answer(address)]), \
+                    patch.object(HTTPConnectionPool, "urlopen", return_value=http_response()) as send:
+                self.assertEqual(collect.download_poster_images([ROOT + "poster.png"]), [])
+                send.assert_not_called()
+
+    def test_poster_checks_redirect_destination_before_http(self):
+        redirect = http_response(302, Location="https://cdn.example.net/poster.png")
+        with patch("socket.getaddrinfo", side_effect=[[dns_answer("8.8.8.8")], [dns_answer("127.0.0.1")]]) as resolve, \
+                patch.object(HTTPConnectionPool, "urlopen", side_effect=[redirect, http_response()]) as send:
+            self.assertEqual(collect.download_poster_images([ROOT + "poster.png"]), [])
+        self.assertEqual(resolve.call_count, 2)
+        send.assert_called_once()
+
+    def test_public_cdn_redirect_uses_vetted_ip_and_preserves_tls_hostname(self):
+        public_image = b"\x89PNG\r\n\x1a\n" + bytes(12_000)
+        redirect = http_response(302, Location="https://cdn.example.net/poster.png")
+        with patch("socket.getaddrinfo", side_effect=[[dns_answer("8.8.8.8")], [dns_answer("1.1.1.1")]]) as resolve, \
+                patch.object(HTTPConnectionPool, "urlopen", autospec=True,
+                             side_effect=[redirect, http_response(body=public_image)]) as send:
+            self.assertEqual(collect.download_poster_images([ROOT + "poster.png"]), [("image/png", public_image)])
+        self.assertEqual(resolve.call_count, 2)
+        for call, (host, address) in zip(send.call_args_list, [("example.org", "8.8.8.8"), ("cdn.example.net", "1.1.1.1")]):
+            pool = call.args[0]
+            self.assertEqual(pool.host, address)
+            self.assertEqual(pool.assert_hostname, host)
+            self.assertEqual(pool.conn_kw["server_hostname"], host)
+            self.assertEqual(call.kwargs["headers"]["Host"], host)
+            self.assertEqual(call.kwargs["headers"]["Referer"], "")
+
+    def test_fake_ip_resolution_uses_only_a_verified_public_destination(self):
+        public_image = b"\x89PNG\r\n\x1a\n" + bytes(12_000)
+        for resolved_ip, accepted in [("8.8.8.8", True), ("127.0.0.1", False)]:
+            with self.subTest(resolved_ip=resolved_ip):
+                dns_json = ('{"Status":0,"Answer":[{"type":1,"data":"%s"}]}' % resolved_ip).encode()
+                with patch("socket.getaddrinfo", return_value=[dns_answer("198.18.0.1")]), \
+                        patch.object(HTTPConnectionPool, "urlopen", autospec=True,
+                                     side_effect=[http_response(body=dns_json), http_response(body=public_image)]) as send:
+                    images = collect.download_poster_images([ROOT + "poster.png?test=fixture"])
+                self.assertEqual(bool(images), accepted)
+                if accepted:
+                    self.assertEqual(images, [("image/png", public_image)])
+                self.assertEqual(send.call_count, 2 if accepted else 1)
+                self.assertIn("name=example.org", send.call_args_list[0].kwargs["url"])
+                self.assertNotIn("fixture", send.call_args_list[0].kwargs["url"])
+                if accepted:
+                    self.assertEqual(send.call_args.args[0].host, resolved_ip)
+
+    def test_configured_loopback_rss_keeps_its_normal_connection_path(self):
+        feed = b"<?xml version='1.0'?><rss version='2.0'><channel><title>Test</title></channel></rss>"
+        response = http_response(body=feed, **{"Content-Type": "application/rss+xml"})
+        with patch.dict(os.environ, WX_TEST="http://127.0.0.1:8001/feed/example.rss"), \
+                patch("socket.getaddrinfo") as resolve, \
+                patch.object(HTTPConnectionPool, "urlopen", autospec=True, return_value=response) as send:
+            self.assertEqual(collect.collect_feed({"feed_env": "WX_TEST"}, NOW)[:2], ([], "ok"))
+        resolve.assert_not_called()
+        self.assertEqual(send.call_args.args[0].host, "127.0.0.1")
 
 
 class RecoveryTests(unittest.TestCase):

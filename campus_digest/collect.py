@@ -3,11 +3,13 @@ from contextvars import ContextVar
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from io import BytesIO
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 import json
 import os
 from pathlib import Path
 import random
 import re
+import socket
 from time import monotonic, sleep
 from urllib.parse import quote_plus, urlsplit
 from zipfile import ZipFile
@@ -28,6 +30,8 @@ POSTER_KEYWORDS = re.compile(r"海报|长图|扫码|二维码|报名通道|一�
 
 
 DIRECT_PROXIES = {"http": None, "https": None}
+_FAKE_IP_RANGE = ip_network("198.18.0.0/15")
+_DNS_NAME = re.compile(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*", re.IGNORECASE)
 _request_deadline = ContextVar("collection_deadline", default=None)
 
 
@@ -48,6 +52,72 @@ def _direct_session() -> requests.Session:
     return session
 
 
+def _resolve_poster_fake_ip(hostname: str) -> list[IPv4Address | IPv6Address]:
+    """Ask a public resolver for the hostname only when the OS returned a Fake-IP address."""
+    name = hostname.rstrip(".")
+    if not _DNS_NAME.fullmatch(name) or name.lower().endswith((".local", ".lan", ".internal", ".localhost", ".arpa")):
+        raise requests.exceptions.InvalidURL("海报地址不是公网域名")
+    deadline = monotonic() + 8
+    if _request_deadline.get() is not None:
+        deadline = min(deadline, _request_deadline.get())
+    with _direct_session() as session:
+        for record_type in (1, 28):  # A, then AAAA if the host has no IPv4 record.
+            remaining = min(4.0, deadline - monotonic())
+            if remaining <= 0:
+                raise requests.Timeout("海报解析时间预算已用尽")
+            with session.get("https://223.5.5.5/resolve", params={"name": name, "type": record_type},
+                             timeout=(remaining / 2, remaining / 2), allow_redirects=False, stream=True) as response:
+                if response.status_code != 200:
+                    raise requests.ConnectionError("海报公网域名解析失败")
+                payload = bytearray()
+                for chunk in response.iter_content(8192):
+                    payload.extend(chunk)
+                    if len(payload) > 32_768 or monotonic() >= deadline:
+                        raise ValueError("海报解析超出大小或时间限制")
+            result = json.loads(payload)
+            if not isinstance(result, dict) or result.get("Status") != 0:
+                raise requests.ConnectionError("海报公网域名解析失败")
+            addresses = [ip_address(record.get("data")) for record in (result.get("Answer") or [])
+                         if isinstance(record, dict) and record.get("type") == record_type]
+            if addresses:
+                return addresses
+    return []
+
+
+class _PublicPosterAdapter(requests.adapters.HTTPAdapter):
+    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+        origin = urlsplit(request.url)
+        port = origin.port or (443 if origin.scheme == "https" else 80)
+        try:
+            endpoints = socket.getaddrinfo(origin.hostname, port, type=socket.SOCK_STREAM)
+        except OSError as error:
+            raise requests.ConnectionError("海报域名解析失败") from error
+
+        candidates = [ip_address(endpoint[4][0]) for endpoint in endpoints]
+        if candidates and all(address in _FAKE_IP_RANGE for address in candidates):
+            candidates = _resolve_poster_fake_ip(origin.hostname)
+
+        addresses = []
+        for address in candidates:
+            if isinstance(address, IPv6Address):
+                if address.scope_id or address.is_site_local:
+                    raise requests.exceptions.InvalidURL("海报地址不是公网地址")
+                address = address.ipv4_mapped or address
+            if not address.is_global or address.is_reserved or address.is_multicast:
+                raise requests.exceptions.InvalidURL("海报地址不是公网地址")
+            addresses.append(address)
+        if not addresses:
+            raise requests.ConnectionError("海报域名没有可用地址")
+
+        hosts, tls = self.build_connection_pool_key_attributes(request, verify, cert)
+        # Use the checked address for the socket and the original hostname for HTTP and TLS.
+        hosts["host"] = str(min(addresses, key=lambda address: address.version))
+        request.headers["Host"] = origin.netloc
+        if origin.scheme == "https":
+            tls.update(server_hostname=origin.hostname, assert_hostname=origin.hostname)
+        return self.poolmanager.connection_from_host(**hosts, pool_kwargs=tls)
+
+
 def describe_error(error: Exception) -> str:
     if isinstance(error, requests.HTTPError) and error.response is not None:
         return f"HTTP {error.response.status_code}"
@@ -61,7 +131,7 @@ def describe_error(error: Exception) -> str:
 
 
 def fetch_with_meta(url: str, limit: int = 4_000_000, same_host: bool = True,
-                    headers: dict | None = None) -> tuple[bytes, str, str]:
+                    headers: dict | None = None, *, public_only: bool = False) -> tuple[bytes, str, str]:
     host = urlsplit(url).hostname if same_host else None
     url = public_link(url, url, host)
     req_headers = {"User-Agent": "SJTU-CampusDigest/0.2"}
@@ -71,6 +141,9 @@ def fetch_with_meta(url: str, limit: int = 4_000_000, same_host: bool = True,
     if _request_deadline.get() is not None:
         deadline = min(deadline, _request_deadline.get())
     with _direct_session() as session:
+        if public_only:
+            for prefix in ("http://", "https://"):
+                session.mount(prefix, _PublicPosterAdapter())
         for _ in range(4):
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -343,7 +416,7 @@ def download_poster_images(
                 break
             try:
                 limit = min(max_single_bytes, max_batch_bytes - total_bytes)
-                raw, _, _ = fetch_with_meta(url, limit=limit, same_host=False, headers=headers)
+                raw, _, _ = fetch_with_meta(url, limit=limit, same_host=False, headers=headers, public_only=True)
             except (ValueError, requests.RequestException):
                 continue
             # 小于 12KB 的分隔线或装饰图片不占用识图配额。
