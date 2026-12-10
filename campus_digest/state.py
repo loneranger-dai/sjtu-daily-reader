@@ -120,6 +120,15 @@ class State:
                 seen_at TEXT NOT NULL,
                 PRIMARY KEY (kind, item_key)
             );
+            CREATE TABLE IF NOT EXISTS deadlines (
+                deadline_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                due_date TEXT NOT NULL,
+                due_display TEXT NOT NULL,
+                url TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS digest_meta (
                 digest_id TEXT PRIMARY KEY REFERENCES digests(id),
                 meta_json TEXT NOT NULL
@@ -368,7 +377,9 @@ class State:
             return
         meta = json.loads(row["meta_json"])
         for kind, keys in meta.items():
-            if isinstance(keys, list) and keys:
+            if kind == "deadlines" and isinstance(keys, list) and keys:
+                self.upsert_deadlines(keys, now)
+            elif isinstance(keys, list) and keys:
                 self.db.executemany(
                     "INSERT OR IGNORE INTO seen_meta VALUES (?, ?, ?)",
                     ((kind, str(key), now.isoformat()) for key in keys),
@@ -420,6 +431,73 @@ class State:
             "SELECT 1 FROM poster_pending WHERE source_id=? AND url=? AND version=? LIMIT 1",
             (item.source_id, item.url, item.hash),
         ).fetchone() is not None
+
+    def upsert_deadlines(self, entries: list[dict], now: datetime) -> int:
+        if not entries:
+            return 0
+        saved = 0
+        with self.db:
+            for entry in entries:
+                title = str(entry.get("title") or "").strip()
+                due_date = str(entry.get("due_date") or "").strip()
+                if not title or len(due_date) != 10:
+                    continue
+                try:
+                    datetime.strptime(due_date, "%Y-%m-%d")
+                except ValueError:
+                    continue
+                due_display = str(entry.get("due_display") or due_date).strip()
+                url = str(entry.get("url") or "").strip()
+                source_name = str(entry.get("source_name") or "").strip()
+                key = f"{due_date}::{title}"
+                self.db.execute(
+                    """INSERT INTO deadlines(deadline_key, title, due_date, due_display, url, source_name, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(deadline_key) DO UPDATE SET
+                         due_display=excluded.due_display,
+                         url=CASE WHEN excluded.url != '' THEN excluded.url ELSE deadlines.url END,
+                         source_name=CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE deadlines.source_name END,
+                         updated_at=excluded.updated_at""",
+                    (key, title, due_date, due_display, url, source_name, now.isoformat()),
+                )
+                saved += 1
+        return saved
+
+    def upcoming_deadlines(self, today: str, *, window_days: int = 7, limit: int = 5) -> list[dict]:
+        base = datetime.strptime(today, "%Y-%m-%d").date()
+        end = (base + timedelta(days=window_days)).isoformat()
+        rows = self.db.execute(
+            """SELECT deadline_key, title, due_date, due_display, url, source_name
+               FROM deadlines
+               WHERE due_date >= ? AND due_date <= ?
+               ORDER BY due_date ASC, title ASC
+               LIMIT ?""",
+            (today, end, limit),
+        ).fetchall()
+        result = []
+        for row in rows:
+            due = datetime.strptime(row["due_date"], "%Y-%m-%d").date()
+            result.append({
+                "deadline_key": row["deadline_key"],
+                "title": row["title"],
+                "due_date": row["due_date"],
+                "due_display": row["due_display"],
+                "url": row["url"],
+                "source_name": row["source_name"],
+                "days_left": (due - base).days,
+            })
+        return result
+
+    def future_deadlines(self, today: str, *, limit: int = 50) -> list[dict]:
+        rows = self.db.execute(
+            """SELECT deadline_key, title, due_date, due_display, url, source_name
+               FROM deadlines
+               WHERE due_date >= ?
+               ORDER BY due_date ASC, title ASC
+               LIMIT ?""",
+            (today, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def delivery(self, digest_id: str):
         return self.db.execute(

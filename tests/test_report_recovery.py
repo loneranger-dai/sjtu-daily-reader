@@ -154,3 +154,85 @@ class ReportRecoveryTests(unittest.TestCase):
         self.assertNotIn("**通知**", body)
         self.assertEqual(body.count(leads[0]["url"]), 1)
         self.assertEqual(len(seen["sogou"]), 1)
+
+    def test_pure_recap_filter_blocks_tuanri_and_summary_but_keeps_action(self):
+        from campus_digest.report import _is_pure_recap
+        self.assertTrue(_is_pure_recap("团日风采 | 机动2612班“砺行计划”联合团日"))
+        self.assertTrue(_is_pure_recap("2026年度“致远杯”赛后总结"))
+        self.assertTrue(_is_pure_recap("交大新一届“三好学生标兵”名单揭晓！"))
+        self.assertFalse(_is_pure_recap("一等奖等你拿！2026科创大赛报名通知"))
+
+    def test_vacuous_notes_suppressed_and_discourse_emoji_cleaned(self):
+        from campus_digest.report import clean_discourse_emoji
+        self.assertEqual(clean_discourse_emoji("怎么和商科女聊天呀:sob: :unknown_xyz:"), "怎么和商科女聊天呀😭")
+        self.generate.return_value.text = json.dumps({
+            "highlights": [],
+            "academic": [{
+                "item_ids": [1],
+                "title": "奖学金公示",
+                "summary": "公示期三天",
+                "me_note": "机动学院入选4人",
+                "shss_note": "本次公示名单中暂未涉及人文学院同学",
+            }],
+            "activities": [], "humanities": [], "dropped_ids": [], "poster_reads": [],
+        })
+        sy = [{"id": 999, "title": "好难过:sob:", "like_count": 10, "posts_count": 5, "url": "https://shuiyuan.sjtu.edu.cn/t/topic/999"}]
+        _, body, *_ = render(self.state, CONFIG, NOW, use_model=True, shuiyuan_topics=sy)
+        self.assertIn("机动：机动学院入选4人", body)
+        self.assertNotIn("暂未涉及人文学院", body)
+        self.assertIn("好难过😭", body)
+        self.assertNotIn(":sob:", body)
+
+    def test_deadlines_countdown_persistence_and_ics_export(self):
+        from campus_digest.report import export_deadlines_ics
+        self.state.upsert_deadlines([
+            {"title": "已过期考试", "due_date": "2026-12-04", "due_display": "12/04", "url": "https://example.org/old", "source_name": "教务处"},
+            {"title": "四六级考试", "due_date": "2026-12-08", "due_display": "12/08 09:00", "url": "https://example.org/cet", "source_name": "教务处"},
+            {"title": "春季选课试选", "due_date": "2026-12-20", "due_display": "12/20 13:00", "url": "https://example.org/course", "source_name": "机动教务办"},
+        ], NOW)
+        upcoming = self.state.upcoming_deadlines("2026-12-06", window_days=7)
+        self.assertEqual([d["title"] for d in upcoming], ["四六级考试"])
+        self.assertEqual(upcoming[0]["days_left"], 2)
+
+        self.generate.return_value.text = json.dumps({
+            "highlights": [], "academic": [], "activities": [], "humanities": [],
+            "dropped_ids": [1], "poster_reads": [],
+            "deadlines": [{"item_id": 1, "title": "今日截止报名", "due_date": "2026-12-06", "due_display": "12/06 17:00"}],
+        })
+        _, body, _, seen, *_ = render(self.state, CONFIG, NOW, use_model=True)
+        self.assertIn("【⏳ 近期 DDL 倒计时】", body)
+        self.assertIn("今天 · 今日截止报名（12/06 17:00）", body)
+        self.assertIn("剩2天 · 四六级考试（12/08 09:00）", body)
+        self.assertEqual(len(seen["deadlines"]), 1)
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            ics_path = Path(td) / "deadlines.ics"
+            self.assertTrue(export_deadlines_ics(self.state.future_deadlines("2026-12-06"), ics_path))
+            ics_text = ics_path.read_text(encoding="utf-8")
+        self.assertIn("BEGIN:VCALENDAR", ics_text)
+        self.assertIn("SUMMARY:四六级考试", ics_text)
+        self.assertIn("SUMMARY:春季选课试选", ics_text)
+        self.assertNotIn("已过期考试", ics_text)
+        self.assertIn("TRIGGER:-P1D", ics_text)
+
+    def test_academic_exam_posters_prioritized_in_budget(self):
+        from dataclasses import replace
+        from campus_digest.report import build_gemini_digest
+        acad_src = {"id": "jwc", "name": "教务处", "category": "教务和馆务"}
+        cfg = {**CONFIG, "websites": [SOURCE, acad_src], "max_total_poster_images": 1, "max_poster_images_per_item": 1}
+        act_item = replace(self.poster, source_id="act", title="社团普通招新", url="https://example.org/act1", images=["https://example.org/act.png"])
+        exam_item = replace(self.poster, source_id="jwc", title="2026秋季学期期末考试安排", url="https://example.org/exam", images=["https://example.org/exam.png"])
+        downloaded_urls = []
+
+        def fake_dl(imgs, **kw):
+            downloaded_urls.extend(imgs)
+            return [("image/png", b"\x89PNG\r\n\x1a\n" + b"0" * 16)]
+
+        self.generate.return_value.text = json.dumps({
+            "highlights": [], "academic": [], "activities": [], "humanities": [],
+            "dropped_ids": [1, 2], "poster_reads": [],
+        })
+        with patch("campus_digest.report.download_poster_images", side_effect=fake_dl):
+            build_gemini_digest([([act_item], False), ([exam_item], False)], cfg, NOW, "noon", [], [])
+        self.assertEqual(downloaded_urls, ["https://example.org/exam.png"])

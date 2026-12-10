@@ -27,7 +27,7 @@ from campus_digest.collect import (
     request_budget,
 )
 from campus_digest.delivery import deliver, send_alert, valid_webhook
-from campus_digest.report import order_items, render
+from campus_digest.report import export_deadlines_ics, order_items, render
 from campus_digest.state import State, enqueue_slot, is_slot_done, run_lock
 
 
@@ -398,7 +398,12 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     logging.info("本地报告 %s", path)
     if not publish:
         return 0
-    return attempt(state, digest_id, webhook, now)
+    rc = attempt(state, digest_id, webhook, now)
+    if rc == 0:
+        future_dls = state.future_deadlines(today)
+        if future_dls and export_deadlines_ics(future_dls, ROOT / "out" / "deadlines.ics"):
+            logging.info("已更新日历导出 %s（共 %d 条未来 DDL）", ROOT / "out" / "deadlines.ics", len(future_dls))
+    return rc
 
 
 def run(args, config: dict, now: datetime, state: State):

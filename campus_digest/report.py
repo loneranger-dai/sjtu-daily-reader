@@ -106,6 +106,19 @@ GEMINI_DIGEST_SCHEMA = {
                 "required": ["idx", "note"],
             },
         },
+        "deadlines": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "item_id": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "due_date": {"type": "string"},
+                    "due_display": {"type": "string"},
+                },
+                "required": ["item_id", "title", "due_date"],
+            },
+        },
     },
     "required": ["highlights", "academic", "activities", "humanities", "dropped_ids", "poster_reads"],
 }
@@ -249,7 +262,115 @@ def _extract_group_deadline_hint(rows: list) -> str:
     return ""
 
 
-NEWS_RECAP_RE = re.compile(r"顺利举行|圆满落幕|成功举办|顺利召开|圆满结束|调研交流|来我馆|青年学者论坛")
+NEWS_RECAP_RE = re.compile(
+    r"顺利举行|圆满落幕|成功举办|顺利召开|圆满结束|调研交流|来我馆|青年学者论坛"
+    r"|团日风采|赛后总结|喜报|纪实|光荣榜|名单揭晓|一等奖"
+)
+ACTION_TITLE_RE = re.compile(r"报名|申请|截止|选课|考试|缓考|补考|招募|预约|评教")
+POSTER_PRIORITY_RE = re.compile(r"期末|考试|选课|评教|四六级|缓考|补考|截止|报名")
+VACUOUS_NOTE_RE = re.compile(r"^(?:本次|本轮|该)?(?:公示|名单|通知|项目|结果){0,3}(?:中)?(?:暂未涉及|未涉及|不涉及|无相关|暂无|无特别说明|无专属|无机动|无人文).*$")
+
+DISCOURSE_EMOJI_MAP = {
+    "sob": "😭", "joy": "😂", "rofl": "🤣", "cry": "😢", "smile": "😊",
+    "sweat_smile": "😅", "thinking": "🤔", "heart": "❤️", "fire": "🔥",
+    "thumbsup": "👍", "+1": "👍", "thumbsdown": "👎", "-1": "👎",
+    "tada": "🎉", "eyes": "👀", "pray": "🙏", "clap": "👏", "angry": "😠",
+    "rage": "😡", "scream": "😱", "sunglasses": "😎", "ok_hand": "👌",
+    "star": "⭐", "sparkles": "✨", "100": "💯", "question": "❓", "warning": "⚠️",
+}
+DISCOURSE_SHORTCODE_RE = re.compile(r":([a-z0-9_+-]{2,24}):", re.IGNORECASE)
+
+
+def clean_discourse_emoji(text: str) -> str:
+    """将水源帖子标题中的 Discourse :shortcode: 短代码替换为常见 Emoji 或移除。"""
+    if not text or ":" not in text:
+        return text
+    def _repl(match: re.Match) -> str:
+        key = match.group(1).lower()
+        return DISCOURSE_EMOJI_MAP.get(key, "")
+    return compact(DISCOURSE_SHORTCODE_RE.sub(_repl, text))
+
+
+def _is_vacuous_note(note: str) -> bool:
+    cleaned = note.strip().rstrip("。！!；;")
+    return not cleaned or bool(VACUOUS_NOTE_RE.match(cleaned))
+
+
+def _is_pure_recap(title: str) -> bool:
+    return bool(NEWS_RECAP_RE.search(title) and not ACTION_TITLE_RE.search(title))
+
+
+def _format_deadlines_block(deadlines: list[dict]) -> list[str]:
+    if not deadlines:
+        return []
+    lines = ["【⏳ 近期 DDL 倒计时】"]
+    for idx, d in enumerate(deadlines[:5], 1):
+        days = int(d.get("days_left", 0))
+        tag = "今天" if days <= 0 else (f"明天" if days == 1 else f"剩{days}天")
+        disp = sanitize_plain_text(str(d.get("due_display") or d.get("due_date") or ""))
+        title = sanitize_plain_text(str(d.get("title") or ""))
+        lines.append(f"{idx}. {tag} · {title}（{disp}）")
+    return lines
+
+
+def export_deadlines_ics(deadlines: list[dict], path) -> bool:
+    """将未来截止/考试事项导出为标准 RFC 5545 .ics 日历文件（零额外依赖）。"""
+    if not deadlines:
+        return False
+
+    def _ics_escape(val: str) -> str:
+        return (
+            val.replace("\\", "\\\\")
+            .replace("\r\n", "\\n")
+            .replace("\n", "\\n")
+            .replace(";", "\\;")
+            .replace(",", "\\,")
+        )
+
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//SJTU Daily Reader//Campus Deadlines//ZH",
+        "CALSCALE:GREGORIAN",
+        "X-WR-CALNAME:交大情报雷达 DDL",
+    ]
+    for d in deadlines:
+        due = str(d.get("due_date") or "").strip()
+        if len(due) != 10:
+            continue
+        try:
+            dt = datetime.strptime(due, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        next_day = dt + timedelta(days=1)
+        title = str(d.get("title") or "").strip()
+        disp = str(d.get("due_display") or due).strip()
+        src = str(d.get("source_name") or "").strip()
+        url = str(d.get("url") or "").strip()
+        uid = re.sub(r"[^a-zA-Z0-9_-]", "-", f"{due}-{title}")[:64] + "@sjtu-daily-reader"
+        desc_parts = [f"时间：{disp}"]
+        if src:
+            desc_parts.append(f"来源：{src}")
+        if url:
+            desc_parts.append(f"原文：{url}")
+        lines.extend([
+            "BEGIN:VEVENT",
+            f"UID:{uid}",
+            f"DTSTART;VALUE=DATE:{dt:%Y%m%d}",
+            f"DTEND;VALUE=DATE:{next_day:%Y%m%d}",
+            f"SUMMARY:{_ics_escape(title)}",
+            f"DESCRIPTION:{_ics_escape(' | '.join(desc_parts))}",
+            "BEGIN:VALARM",
+            "ACTION:DISPLAY",
+            f"DESCRIPTION:{_ics_escape(title)}",
+            "TRIGGER:-P1D",
+            "END:VALARM",
+            "END:VEVENT",
+        ])
+    lines.append("END:VCALENDAR")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    return True
 
 
 def _is_protected_group(rows: list, sources: dict) -> bool:
@@ -257,7 +378,7 @@ def _is_protected_group(rows: list, sources: dict) -> bool:
     但不强行保护纯新闻回顾与无行动要求的旧公示，避免人文板块臃肿。"""
     for item in rows:
         cat = sources.get(item.source_id, {}).get("category", "")
-        if NEWS_RECAP_RE.search(item.title):
+        if _is_pure_recap(item.title):
             continue
         if cat == "教务和馆务":
             return True
@@ -334,7 +455,8 @@ def _build_system_prompt(slot: str, now: datetime) -> str:
 5. 对附带的海报原图，逐个 poster_id 识别。把实际读到的时间、地点、主讲人、报名方式或截止日期写入 poster_reads 的 details。未读到具体信息就省略该 poster_id，禁止用“见海报”等占位文字充当识图结果。
 6. 必看重点（highlights）：提炼 1~3 条最紧急或最重要的事项（选课/考试/临近截止/热门抢票）。
 7. 防遗漏记账要求：每一条输入候选项（idx）要么被收入 academic / activities / humanities（可合并），要么在确认无关后显式写入 dropped_ids，不要无故静默漏掉。
-8. 纯文本字段：所有 summary / title / me_note / shss_note 必须是干净纯文本，严禁使用任何 Markdown 语法（不要 **、##、[]()），也不要在文案里重复写 URL（Python 会自动按 item_ids 精确注入原始链接）。"""
+8. 纯文本字段：所有 summary / title / me_note / shss_note 必须是干净纯文本，严禁使用任何 Markdown 语法（不要 **、##、[]()），也不要在文案里重复写 URL（Python 会自动按 item_ids 精确注入原始链接）。若某条目与机动或人文无专属细则，me_note / shss_note 请直接留空字符串，禁止写“暂未涉及”。
+9. 近期 DDL 抽取（deadlines）：对含明确未来截止日期、考试日期或选课开启日期的重要条目（选课/评教/考试/重要报名截止），提取为 deadlines 列表（item_id 填关联 idx，title 写简短事项名，due_date 严格用 YYYY-MM-DD 格式，due_display 写易读时间如 12/14 13:00）。"""
 
 
 def _render_structured_ai_digest(
@@ -398,7 +520,7 @@ def _render_structured_ai_digest(
         if gid in referenced_in_sections:
             continue
         is_recap_or_old_pub = all(
-            NEWS_RECAP_RE.search(r.title)
+            _is_pure_recap(r.title)
             or ("公示" in r.title and not re.search(r"报名|申请|截止|选课|考试|缓考|补考", r.title))
             for r in rows
         )
@@ -452,9 +574,9 @@ def _render_structured_ai_digest(
                 lines.append(f"{idx}. {title}")
                 if summary:
                     lines.append(f"   要点：{summary}")
-                if me_note:
+                if me_note and not _is_vacuous_note(me_note):
                     lines.append(f"   机动：{me_note}")
-                if shss_note:
+                if shss_note and not _is_vacuous_note(shss_note):
                     lines.append(f"   人文：{shss_note}")
                 for src_name, u in urls:
                     for note in notes_by_url.get(u, ()):
@@ -477,14 +599,14 @@ def _render_structured_ai_digest(
                 rendered_sy += 1
                 published_sy_ids.append(str(tid))
                 summary = sanitize_plain_text(str(pick.get("summary", "")))
-                lines.append(f"{rendered_sy}. {compact(t['title'])}（赞{t.get('like_count', 0)}/评{t.get('posts_count', 0)}）")
+                lines.append(f"{rendered_sy}. {clean_discourse_emoji(compact(t['title']))}（赞{t.get('like_count', 0)}/评{t.get('posts_count', 0)}）")
                 if summary:
                     lines.append(f"   看点：{summary}")
                 lines.append(f"   原帖：{t['url']}")
         if rendered_sy == 0:
             for idx, t in enumerate(shuiyuan_topics[:8], 1):
                 published_sy_ids.append(str(t["id"]))
-                lines.append(f"{idx}. {compact(t['title'])}（赞{t.get('like_count', 0)}/评{t.get('posts_count', 0)}）")
+                lines.append(f"{idx}. {clean_discourse_emoji(compact(t['title']))}（赞{t.get('like_count', 0)}/评{t.get('posts_count', 0)}）")
                 lines.append(f"   原帖：{t['url']}")
         lines.append("")
 
@@ -506,9 +628,31 @@ def _render_structured_ai_digest(
                     lines.append(f"   线索：{lead['url']}")
             lines.append("")
 
+    extracted_deadlines = []
+    for dl in (parsed.get("deadlines") or []):
+        if not isinstance(dl, dict):
+            continue
+        iid = dl.get("item_id")
+        title = sanitize_plain_text(str(dl.get("title") or ""))
+        due_date = str(dl.get("due_date") or "").strip()
+        if type(iid) is not int or iid not in group_map or not title or len(due_date) != 10:
+            continue
+        try:
+            datetime.strptime(due_date, "%Y-%m-%d")
+        except ValueError:
+            continue
+        primary = group_map[iid][0]
+        extracted_deadlines.append({
+            "title": title[:60],
+            "due_date": due_date,
+            "due_display": sanitize_plain_text(str(dl.get("due_display") or due_date))[:30],
+            "url": primary.url,
+            "source_name": sources.get(primary.source_id, {}).get("name", primary.source_id),
+        })
+
     accounted = published_group_ids | dropped_group_ids
     included_items = [item for gid in sorted(accounted) for item in group_map[gid]]
-    meta_seen = {"shuiyuan": published_sy_ids, "sogou": published_sg_keys}
+    meta_seen = {"shuiyuan": published_sy_ids, "sogou": published_sg_keys, "deadlines": extracted_deadlines}
     return "\n".join(lines).strip(), included_items, meta_seen
 
 
@@ -621,6 +765,13 @@ def build_gemini_digest(
             + json.dumps(request_data, ensure_ascii=False)
         ]
 
+        poster_jobs.sort(
+            key=lambda pair: (
+                sources.get(pair[1].source_id, {}).get("category") != "教务和馆务",
+                not bool(POSTER_PRIORITY_RE.search(pair[1].title)),
+                pair[0],
+            )
+        )
         poster_count = 0
         total_img_bytes = 0
         sent_posters = {}
@@ -649,7 +800,7 @@ def build_gemini_digest(
         )
         _wait_local_proxy_ready(max_wait=15.0)
         response = None
-        retry_delays = (8, 12)
+        retry_delays = (10, 20, 30)
         for attempt_idx in range(len(retry_delays) + 1):
             try:
                 with genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=90_000)) as client:
@@ -773,7 +924,7 @@ def _render_local_fallback(
         for idx, topic in enumerate(shuiyuan_topics[:8], 1):
             published_sy_ids.append(str(topic["id"]))
             meta = f"赞{topic.get('like_count', 0)}/评{topic.get('posts_count', 0)}"
-            lines.append(f"{idx}. {compact(topic['title'])}（{meta}）")
+            lines.append(f"{idx}. {clean_discourse_emoji(compact(topic['title']))}（{meta}）")
             lines.append(f"   原帖：{topic['url']}")
 
     if sogou_leads:
@@ -820,9 +971,8 @@ def render(
 
     lines = [title, f"⏰ {now:%H:%M} | {slot_label} | {model_status}"]
     if ai_body and ai_included is not None:
-        lines.extend(["", ai_body])
         included = ai_included
-        meta_seen = ai_meta or {"shuiyuan": [], "sogou": []}
+        meta_seen = ai_meta or {"shuiyuan": [], "sogou": [], "deadlines": []}
         poster_pending = ocr_pending
     else:
         threshold = int(config.get("poster_text_threshold", 150))
@@ -830,8 +980,31 @@ def render(
             [g for g in groups if not all((r.source_id, r.url) in reported for r in g[0])],
             sources, shuiyuan_topics, sogou_leads, poster_threshold=threshold, completed_posters=reported - pending
         )
-        lines.extend(fallback_lines)
         ocr_done = []
+
+    today_str = now.date().isoformat()
+    upcoming_map = {}
+    if hasattr(state, "upcoming_deadlines"):
+        for d in state.upcoming_deadlines(today_str, window_days=7, limit=5):
+            upcoming_map[d["deadline_key"]] = d
+    for d in (meta_seen.get("deadlines") or []):
+        due = str(d.get("due_date") or "")
+        if len(due) == 10:
+            try:
+                days_left = (datetime.strptime(due, "%Y-%m-%d").date() - now.date()).days
+            except ValueError:
+                continue
+            if 0 <= days_left <= 7:
+                key = f"{due}::{d['title']}"
+                upcoming_map[key] = {**d, "deadline_key": key, "days_left": days_left}
+    upcoming_sorted = sorted(upcoming_map.values(), key=lambda x: (x["due_date"], x["title"]))[:5]
+    if upcoming_sorted:
+        lines.extend(["", *_format_deadlines_block(upcoming_sorted)])
+
+    if ai_body and ai_included is not None:
+        lines.extend(["", ai_body])
+    else:
+        lines.extend(fallback_lines)
 
     lines.extend(["", "【📊 来源覆盖与运行状态】"])
     for key, label in (("websites", "官网静态抓取"), ("wechat", "核心公众号 Feed")):
