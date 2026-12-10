@@ -34,6 +34,8 @@ from campus_digest.state import State, enqueue_slot, is_slot_done, run_lock
 ROOT = Path(__file__).resolve().parent
 DELIVERY_LABELS = {"missing": "无待发记录", "pending": "待发", "submitted": "已受理", "uncertain": "待核对"}
 COLLECTION_BUDGET_SECONDS = 480  # 采集阶段总硬预算 8 分钟，为 AI 与推送预留充足时间
+RUN_BUDGET_SECONDS = 900.0
+MIN_NEW_SLOT_SECONDS = 180.0  # 给晚班官网、Feed、水源、搜狗和投递保留最小可用时间
 RECENT_CACHE_TTL_SECONDS = 12 * 3600  # 近 7 天内的通知正文缓存 12 小时后复检，防同 URL 同标题修订漏抓
 MAX_PAGINATE_PAGES = 5
 
@@ -303,11 +305,12 @@ def _refresh_deadlines_ics(state: State, now: datetime) -> None:
         logging.warning("导出日历文件失败（%s），下次运行可重试，不影响已推送日报", type(exc).__name__)
 
 
-def attempt(state: State, digest_id: str, webhook_url: str, now: datetime, *, manual_retry: bool = False) -> int:
+def attempt(state: State, digest_id: str, webhook_url: str, now: datetime, *, manual_retry: bool = False,
+            deadline: float | None = None) -> int:
     if not valid_webhook(webhook_url):
         logging.error("请在 .env 中填写企业微信群机器人 WECOM_WEBHOOK（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...）")
         return 2
-    result = deliver(state, digest_id, webhook_url, manual_retry=manual_retry)
+    result = deliver(state, digest_id, webhook_url, manual_retry=manual_retry, deadline=deadline)
     delivery = state.delivery(digest_id)
     detail = delivery["detail"] if delivery else ""
     logging.info("%s · %s · %s", digest_id, DELIVERY_LABELS[result], detail)
@@ -317,8 +320,9 @@ def attempt(state: State, digest_id: str, webhook_url: str, now: datetime, *, ma
     return 2
 
 
-def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_id: str) -> int:
-    slot_deadline = monotonic() + 900.0
+def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_id: str,
+             *, deadline: float | None = None) -> int:
+    slot_deadline = monotonic() + RUN_BUDGET_SECONDS if deadline is None else deadline
     today = now.date().isoformat()
     slot_cfg = config.get("slots", {}).get(slot, {})
     webhook = os.getenv("WECOM_WEBHOOK", "").strip()
@@ -331,7 +335,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
             _refresh_deadlines_ics(state, now)
             logging.info("%s 已受理，本班次跳过重复推送", digest_id)
             return 0
-        return attempt(state, digest_id, webhook, now)
+        return attempt(state, digest_id, webhook, now, deadline=slot_deadline)
 
     configured_wx_ids: list[str] = []
     shuiyuan_topics: list[dict] = []
@@ -340,7 +344,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     sogou_status = ""
 
     if not args.report_only:
-        deadline = monotonic() + COLLECTION_BUDGET_SECONDS
+        deadline = min(monotonic() + COLLECTION_BUDGET_SECONDS, slot_deadline - 20.0)
         include_sy = slot_cfg.get("include_shuiyuan", slot == "evening")
         include_sg = slot_cfg.get("include_sogou", slot == "evening") and config.get("sogou_enabled", True)
         # Keep time for the local feeds and evening-only sources even when a website stalls.
@@ -362,7 +366,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
                     state, alert_id,
                     f"交大情报雷达告警（{today}）",
                     f"⚠️ 交大情报雷达告警（{today}）：公众号抓取异常\n\n{health_issue}\n\n请打开 {werss_url} 检查 we-mp-rss 状态并重新扫码。",
-                    webhook,
+                    webhook, deadline=feed_deadline,
                 )
 
         if include_sy and monotonic() < deadline - sogou_reserve:
@@ -388,6 +392,8 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
         and not args.dry_run and not args.report_only and not args.force
     ):
         logging.info("%s 本班次无新增内容，直接跳过 Gemini 调用与推送", digest_id)
+        if publish:
+            _refresh_deadlines_ics(state, now)
         return 0
 
     title, markdown, items, meta_seen, poster_pending, ocr_done = render(
@@ -402,6 +408,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     )
     if publish and not args.force and not (items or ocr_done or any(meta_seen.values())):
         logging.info("%s 没有可刊发的新内容，保留尚待补识的海报", digest_id)
+        _refresh_deadlines_ics(state, now)
         return 0
     path = ROOT / "out" / (f"{digest_id}.txt" if publish else f"{digest_id}.preview.txt")
     save_file(path, markdown)
@@ -413,10 +420,11 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     logging.info("本地报告 %s", path)
     if not publish:
         return 0
-    return attempt(state, digest_id, webhook, now)
+    return attempt(state, digest_id, webhook, now, deadline=slot_deadline)
 
 
-def run(args, config: dict, now: datetime, state: State):
+def run(args, config: dict, now: datetime, state: State, *, deadline: float | None = None):
+    deadline = monotonic() + RUN_BUDGET_SECONDS if deadline is None else deadline
     today = now.date().isoformat()
     slot = resolve_slot(args.slot, now)
     webhook = os.getenv("WECOM_WEBHOOK", "").strip()
@@ -442,12 +450,12 @@ def run(args, config: dict, now: datetime, state: State):
                 [],
                 queue=True,
             )
-        return attempt(state, probe, webhook, now)
+        return attempt(state, probe, webhook, now, deadline=deadline)
     if args.retry_delivery:
-        return attempt(state, digest_id, webhook, now, manual_retry=True)
+        return attempt(state, digest_id, webhook, now, manual_retry=True, deadline=deadline)
 
     if not (args.once and config["publish_enabled"]):
-        return run_slot(args, config, now, state, slot, digest_id)
+        return run_slot(args, config, now, state, slot, digest_id, deadline=deadline)
 
     # 正式班次：持续消费持久待办队列，仅在 rc == 0（投递成功或确无新增）时结单
     overall_rc = 0
@@ -458,10 +466,14 @@ def run(args, config: dict, now: datetime, state: State):
             break
         for row in queued:
             q_id, q_slot = row["digest_id"], row["slot"]
+            minimum = 20.0 if state.delivery(q_id) else MIN_NEW_SLOT_SECONDS
+            if deadline - monotonic() < minimum:
+                logging.warning("本次进程时间预算不足，剩余班次继续保留待办")
+                return 2
             visited.add(q_id)
             logging.info("执行班次：%s (%s)", q_id, q_slot)
             try:
-                rc = run_slot(args, config, now, state, q_slot, q_id)
+                rc = run_slot(args, config, now, state, q_slot, q_id, deadline=deadline)
             except (OSError, ValueError, sqlite3.Error) as error:
                 logging.error("班次 %s 保留待办（%s）", q_id, type(error).__name__)
                 rc = 2
@@ -501,10 +513,11 @@ def run_with_slot_handoff(
         if monotonic() >= wait_until:
             logging.warning("等待运行锁超时，班次 %s 保留在待办队列等待下次补跑", digest_id)
             return 1
-        sleep(retry_interval)
+        sleep(min(retry_interval, max(0, wait_until - monotonic())))
 
 
 def main() -> int:
+    deadline = monotonic() + RUN_BUDGET_SECONDS
     args = parse_args()
     load_dotenv(ROOT / ".env", interpolate=False)
     if getattr(args, "werss_app_dir", None):
@@ -537,7 +550,7 @@ def main() -> int:
 
     def execute_locked() -> int:
         with State(directory) as state:
-            return run(args, config, now, state)
+            return run(args, config, now, state, deadline=deadline)
 
     try:
         return run_with_slot_handoff(

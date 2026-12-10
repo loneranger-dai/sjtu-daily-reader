@@ -329,36 +329,28 @@ def download_poster_images(
     max_images: int = 2,
     max_single_bytes: int = 2_500_000,
     max_batch_bytes: int = 4_000_000,
+    *,
+    deadline: float | None = None,
 ) -> list[tuple[str, bytes]]:
     """带 Referer: "" 请求头本地下载前 1~2 张真实海报图片字节流，魔数校验并控制总字节预算。"""
     downloaded: list[tuple[str, bytes]] = []
     total_bytes = 0
     headers = {"User-Agent": BROWSER_UA, "Referer": ""}
-    with _direct_session() as session:
+    with request_budget(deadline):
         for url in urls[:6]:
-            if len(downloaded) >= max_images or total_bytes >= max_batch_bytes:
+            if (len(downloaded) >= max_images or total_bytes >= max_batch_bytes
+                    or (deadline is not None and monotonic() >= deadline)):
                 break
             try:
-                with session.get(url, headers=headers, proxies=DIRECT_PROXIES,
-                                 timeout=(4, 8), stream=True, allow_redirects=True) as resp:
-                    resp.raise_for_status()
-                    buf = bytearray()
-                    for chunk in resp.iter_content(32_768):
-                        buf.extend(chunk)
-                        if len(buf) > max_single_bytes:
-                            buf.clear()
-                            break
-                    raw = bytes(buf)
-                    # 过滤小于 12KB 的秀米分隔线/装饰小图，并用魔数严格验证非 HTML 错误页
-                    if len(raw) < 12_000 or total_bytes + len(raw) > max_batch_bytes:
-                        continue
-                    mime = _detect_image_mime(raw)
-                    if not mime:
-                        continue
-                    downloaded.append((mime, raw))
-                    total_bytes += len(raw)
-            except Exception:
+                limit = min(max_single_bytes, max_batch_bytes - total_bytes)
+                raw, _, _ = fetch_with_meta(url, limit=limit, same_host=False, headers=headers)
+            except (ValueError, requests.RequestException):
                 continue
+            # 小于 12KB 的分隔线或装饰图片不占用识图配额。
+            mime = _detect_image_mime(raw) if len(raw) >= 12_000 else None
+            if mime:
+                downloaded.append((mime, raw))
+                total_bytes += len(raw)
     return downloaded
 
 

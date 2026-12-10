@@ -237,7 +237,7 @@ class ReportRecoveryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             ics_path = Path(td) / "deadlines.ics"
-            # 同一天两个等长中文标题应生成不同 UID，且严格 CRLF、含 DTSTAMP、带时刻用 TZID、折行 <=75B
+            # 同一天两个等长中文标题应生成不同 UID，且严格 CRLF、含 DTSTAMP、带时刻用 UTC、折行 <=75B
             sample_dls = [
                 {"deadline_key": "a::1", "title": "大学考试", "due_date": "2026-12-08", "due_display": "12/08 17:00", "url": "https://example.org/1", "source_name": "教务处"},
                 {"deadline_key": "b::2", "title": "选课报名", "due_date": "2026-12-08", "due_display": "12/08", "url": "https://example.org/2", "source_name": "机动教务办"},
@@ -252,7 +252,7 @@ class ReportRecoveryTests(unittest.TestCase):
             uids = [l for l in ics_text.splitlines() if l.startswith("UID:")]
             self.assertEqual(len(set(uids)), 2)
             self.assertIn("DTSTAMP:", ics_text)
-            self.assertIn("DTSTART;TZID=Asia/Shanghai:20261208T170000", ics_text)
+            self.assertIn("DTSTART:20261208T090000Z", ics_text)
             self.assertIn("DTSTART;VALUE=DATE:20261208", ics_text)
             self.assertIn("DTEND;VALUE=DATE:20261209", ics_text)
             # 空列表应刷新为空日历，不留旧事件

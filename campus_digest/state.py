@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .types import Item
+from .types import Item, deadline_expired
 from .delivery import URL_TOKEN_PATTERN, _map_items_to_chunks
 
 
@@ -128,6 +128,10 @@ class State:
                 url TEXT NOT NULL,
                 source_name TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deadline_receipts (
+                deadline_key TEXT PRIMARY KEY,
+                outbox_sequence INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS digest_meta (
                 digest_id TEXT PRIMARY KEY REFERENCES digests(id),
@@ -377,8 +381,9 @@ class State:
             return
         meta = json.loads(row["meta_json"])
         for kind, keys in meta.items():
-            if kind == "deadlines" and isinstance(keys, list) and keys:
-                self._upsert_deadlines_in_tx(keys, now)
+            if kind == "deadlines":
+                if isinstance(keys, list):
+                    self._upsert_deadlines_in_tx(keys, now, sequence=row["sequence"])
             elif isinstance(keys, list) and keys:
                 self.db.executemany(
                     "INSERT OR IGNORE INTO seen_meta VALUES (?, ?, ?)",
@@ -432,7 +437,7 @@ class State:
             (item.source_id, item.url, item.hash),
         ).fetchone() is not None
 
-    def _upsert_deadlines_in_tx(self, entries: list[dict], now: datetime) -> int:
+    def _upsert_deadlines_in_tx(self, entries: list[dict], now: datetime, *, sequence: int | None = None) -> int:
         if not entries:
             return 0
         saved = 0
@@ -448,10 +453,31 @@ class State:
             due_display = str(entry.get("due_display") or due_date).strip()
             url = str(entry.get("url") or "").strip()
             source_name = str(entry.get("source_name") or "").strip()
-            # 稳定标识：优先按 (来源, 原文URL)，同一通知延期/改名时覆盖旧日期而非并存重复项
             key = str(entry.get("deadline_key") or "").strip() or (
                 f"{source_name}::{url}" if url else f"{source_name}::{title}"
             )
+            # A grounded entry supersedes the legacy per-article entry for the same source.
+            if url:
+                if key.startswith("ddl:v2:"):
+                    self.db.execute(
+                        "DELETE FROM deadlines WHERE url=? AND source_name=? AND deadline_key NOT LIKE 'ddl:v2:%'",
+                        (url, source_name),
+                    )
+                elif self.db.execute(
+                    "SELECT 1 FROM deadlines WHERE url=? AND source_name=? AND deadline_key LIKE 'ddl:v2:%' LIMIT 1",
+                    (url, source_name),
+                ).fetchone():
+                    continue
+            if sequence is not None:
+                # Older receipts may arrive after a later digest has already corrected the date.
+                changed = self.db.execute(
+                    """INSERT INTO deadline_receipts VALUES (?, ?)
+                       ON CONFLICT(deadline_key) DO UPDATE SET outbox_sequence=excluded.outbox_sequence
+                       WHERE deadline_receipts.outbox_sequence<=excluded.outbox_sequence""",
+                    (key, sequence),
+                )
+                if not changed.rowcount:
+                    continue
             self.db.execute(
                 """INSERT INTO deadlines(deadline_key, title, due_date, due_display, url, source_name, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -473,19 +499,6 @@ class State:
         with self.db:
             return self._upsert_deadlines_in_tx(entries, now)
 
-    @staticmethod
-    def _is_expired_same_day(due_date: str, due_display: str, now_dt: datetime | None) -> bool:
-        if now_dt is None or due_date != now_dt.date().isoformat():
-            return False
-        import re as _re
-        m = _re.search(r"(?<!\d)(\d{1,2})[:：](\d{2})(?!\d)", due_display or "")
-        if not m:
-            return False
-        hh, mm = int(m.group(1)), int(m.group(2))
-        if not (0 <= hh <= 23 and 0 <= mm <= 59):
-            return False
-        return (hh, mm) < (now_dt.hour, now_dt.minute)
-
     def upcoming_deadlines(self, today: str | datetime, *, window_days: int = 7, limit: int = 5) -> list[dict]:
         now_dt = today if isinstance(today, datetime) else None
         today_str = now_dt.date().isoformat() if now_dt else str(today)
@@ -500,7 +513,7 @@ class State:
         ).fetchall()
         result = []
         for row in rows:
-            if self._is_expired_same_day(row["due_date"], row["due_display"], now_dt):
+            if deadline_expired(row["due_date"], row["due_display"], now_dt):
                 continue
             due = datetime.strptime(row["due_date"], "%Y-%m-%d").date()
             result.append({
@@ -528,7 +541,7 @@ class State:
         ).fetchall()
         out = []
         for row in rows:
-            if self._is_expired_same_day(row["due_date"], row["due_display"], now_dt):
+            if deadline_expired(row["due_date"], row["due_display"], now_dt):
                 continue
             out.append(dict(row))
             if len(out) >= limit:

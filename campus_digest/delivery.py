@@ -1,7 +1,7 @@
 import logging
 import re
 from hashlib import sha256
-from time import sleep
+from time import monotonic, sleep
 
 import requests
 
@@ -162,7 +162,7 @@ def _map_items_to_chunks(chunks: list[str], digest_items: list, *, legacy_markdo
     return mapping
 
 
-def _post_wecom_text(webhook_url: str, content: str) -> tuple[bool | None, str]:
+def _post_wecom_text(webhook_url: str, content: str, *, timeout: tuple[float, float] = (5, 10)) -> tuple[bool | None, str]:
     """显式绕过本地代理直连企微群机器人，严格校验 HTTP 2xx 且 errcode 为整数 0。"""
     session = requests.Session()
     session.trust_env = False
@@ -171,7 +171,7 @@ def _post_wecom_text(webhook_url: str, content: str) -> tuple[bool | None, str]:
             webhook_url.strip(),
             json={"msgtype": "text", "text": {"content": content}},
             proxies={"http": None, "https": None},
-            timeout=(5, 10),
+            timeout=timeout,
             allow_redirects=False,
         )
     finally:
@@ -193,7 +193,7 @@ def _post_wecom_text(webhook_url: str, content: str) -> tuple[bool | None, str]:
     return False, f"errcode={errcode}, errmsg={errmsg}"
 
 
-def deliver(state, digest_id: str, webhook_url: str, *, manual_retry: bool = False) -> str:
+def deliver(state, digest_id: str, webhook_url: str, *, manual_retry: bool = False, deadline: float | None = None) -> str:
     pending = state.delivery(digest_id)
     if pending is None:
         return "missing"
@@ -243,6 +243,20 @@ def deliver(state, digest_id: str, webhook_url: str, *, manual_retry: bool = Fal
             final_status = "pending"
             final_detail = f"第 {idx + 1}/{total} 段部分内容已由后续班次受理，如需整段补发请使用 --retry-delivery"
             break
+        delay = CHUNK_INTERVAL_SECONDS if sent_now > 0 else 0
+        remaining = 15.0 if deadline is None else deadline - monotonic() - delay
+        if remaining < 1.0:
+            final_status = "pending"
+            final_detail = f"运行预算不足，保留第 {idx + 1}/{total} 段待发"
+            break
+        if delay:
+            sleep(delay)
+        if deadline is not None:
+            remaining = deadline - monotonic()
+            if remaining < 1.0:
+                final_status = "pending"
+                final_detail = f"运行预算不足，保留第 {idx + 1}/{total} 段待发"
+                break
         if sent_now == 0:
             if pending["attempts"] >= MAX_ATTEMPTS and not manual_retry:
                 final_status = "pending"
@@ -251,11 +265,10 @@ def deliver(state, digest_id: str, webhook_url: str, *, manual_retry: bool = Fal
                     final_detail = pending["detail"]
                 break
             state.update_delivery(digest_id, "uncertain", "分段推送进行中", increment=True)
-        if sent_now > 0:
-            sleep(CHUNK_INTERVAL_SECONDS)
         state.update_chunk(digest_id, idx, "uncertain", "发送中")
         try:
-            ok, msg = _post_wecom_text(webhook_url, row["content"])
+            limits = {} if deadline is None else {"timeout": (min(5, remaining / 3), min(10, remaining * 2 / 3))}
+            ok, msg = _post_wecom_text(webhook_url, row["content"], **limits)
             if ok is None:
                 state.update_chunk(digest_id, idx, "uncertain", msg)
                 final_status = "uncertain"
@@ -284,11 +297,11 @@ def deliver(state, digest_id: str, webhook_url: str, *, manual_retry: bool = Fal
     return final_status
 
 
-def send_alert(state, alert_id: str, title: str, content: str, webhook_url: str) -> str:
+def send_alert(state, alert_id: str, title: str, content: str, webhook_url: str, *, deadline: float | None = None) -> str:
     """发送去重后的运维告警（如 we-mp-rss Cookie 过期告警），同日仅推送一次。"""
     existing = state.delivery(alert_id)
     if existing and existing["status"] == "submitted":
         return "submitted"
     if not existing:
         state.save_digest(alert_id, title, content, [], queue=True)
-    return deliver(state, alert_id, webhook_url)
+    return deliver(state, alert_id, webhook_url, deadline=deadline)

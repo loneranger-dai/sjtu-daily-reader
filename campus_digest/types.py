@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, time
 from hashlib import sha256
 import json
 import re
@@ -6,6 +7,23 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 
 DATE_PATTERN = re.compile(r"(?<!\d)(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?!\d)")
+DEADLINE_CLOCK_RE = re.compile(r"(?<!\d)(\d{1,2})[:：](\d{2})(?!\d)")
+
+
+def deadline_clock(display: str) -> time | None:
+    match = DEADLINE_CLOCK_RE.search(display)
+    if match:
+        hour, minute = map(int, match.groups())
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return time(hour, minute)
+    return None
+
+
+def deadline_expired(due_date: str, display: str, now: datetime | None) -> bool:
+    if now is None or due_date != now.date().isoformat():
+        return False
+    clock = deadline_clock(display)
+    return clock is not None and clock < now.time()
 
 
 def public_link(base: str, address: str, host: str | None = None) -> str:
