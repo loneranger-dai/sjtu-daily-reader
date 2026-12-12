@@ -242,3 +242,34 @@ class SlotRuntimeTests(unittest.TestCase):
         parsed = _json.loads(ps_proc.stdout.decode("utf-8-sig").strip())
         self.assertEqual(parsed["AppDir"], trailing_dir)
         self.assertEqual(parsed["BaseUrl"], base_url)
+
+    def test_frozen_main_stops_before_handoff_collection_and_delivery(self):
+        shutil.copyfile(ROOT / "sources.json", self.path / "sources.json")
+        (self.path / ".env").write_text("MIGRATION_FREEZE=true\n", encoding="utf-8")
+        with State(self.path / "data") as state, patch.object(digest, "ROOT", self.path), \
+                patch.dict(os.environ, {}, clear=True), patch("digest.run_with_slot_handoff") as handoff, \
+                patch("digest.collect_websites") as collect, patch("digest.deliver") as send:
+            for flag in ("--once", "--send-test", "--retry-delivery"):
+                for publish in ("true", "false"):
+                    with self.subTest(flag=flag, publish=publish), patch.object(sys, "argv", ["digest.py", flag]):
+                        os.environ["PUBLISH_ENABLED"] = publish
+                        with self.assertLogs(level="ERROR") as logs:
+                            self.assertEqual(digest.main(), 2)
+                        self.assertIn("MIGRATION_FREEZE", str(logs.output))
+                        for table in ("slot_queue", "outbox"):
+                            self.assertEqual(state.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+            handoff.assert_not_called()
+            collect.assert_not_called()
+            send.assert_not_called()
+
+    def test_migration_freeze_blocks_send_test_retry_and_once_publish(self):
+        self.state.save_digest("d-freeze", "标题", "内容", [], queue=True)
+        with patch.dict(os.environ, {"MIGRATION_FREEZE": "true", "WECOM_WEBHOOK": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=offline"}):
+            with patch("campus_digest.delivery._post_wecom_text") as post:
+                with patch.object(sys, "argv", ["digest.py", "--send-test"]):
+                    self.assertEqual(digest.run(digest.parse_args(), dict(self.config, publish_enabled=False), NOW, self.state), 2)
+                with patch.object(sys, "argv", ["digest.py", "--retry-delivery", "--date", "d-freeze"]):
+                    self.assertEqual(digest.run(digest.parse_args(), dict(self.config, publish_enabled=False), NOW, self.state), 2)
+                with patch.object(sys, "argv", ["digest.py", "--once", "--slot", "evening"]):
+                    self.assertEqual(digest.run(digest.parse_args(), dict(self.config, publish_enabled=True), NOW, self.state), 2)
+                post.assert_not_called()

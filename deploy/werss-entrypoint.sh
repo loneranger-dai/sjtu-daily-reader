@@ -7,11 +7,18 @@ ARCH="$(uname -m)"
 PLANT_PATH="${PLANT_PATH:-/app/env}"
 VENV_DIR="${PLANT_PATH}_${ARCH}"
 
+# Preserve caller-supplied BROWSER_TYPE so /app/environment.sh cannot overwrite it back to webkit.
+SAVED_BROWSER_TYPE="${BROWSER_TYPE:-}"
+
 # Mirror the image's startup environment, including scripts that expect unset variables.
 set +u
 source /app/environment.sh
 source "${VENV_DIR}/bin/activate"
 set -u
+
+if [ -n "${SAVED_BROWSER_TYPE}" ]; then
+    export BROWSER_TYPE="${SAVED_BROWSER_TYPE}"
+fi
 
 if [ "${HEADLESS:-true}" != "true" ] || [ "${ENABLE_XVFB:-false}" = "true" ]; then
     export DISPLAY=:99

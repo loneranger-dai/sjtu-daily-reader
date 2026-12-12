@@ -82,6 +82,17 @@ class DeployConfigTests(unittest.TestCase):
         entrypoint_text = entrypoint_bytes.decode("utf-8")
         self.assertIn("run_we_mp_rss_safe.py", entrypoint_text)
         self.assertNotIn("python3 main.py", entrypoint_text)
+        self.assertIn("SAVED_BROWSER_TYPE", entrypoint_text)
+        self.assertLess(entrypoint_text.index("SAVED_BROWSER_TYPE="), entrypoint_text.index("source /app/environment.sh"))
+        self.assertGreater(entrypoint_text.index('export BROWSER_TYPE="${SAVED_BROWSER_TYPE}"'), entrypoint_text.index("source /app/environment.sh"))
+
+        preflight = (ROOT / "deploy" / "preflight_check.sh").read_text(encoding="utf-8")
+        self.assertIn("radar:radar", preflight)
+        self.assertIn("sudo -u radar", preflight)
+
+        guide = (ROOT / "deploy" / "CLOUD_DEPLOY.md").read_text(encoding="utf-8")
+        for token in ("slot_queue", "MIGRATION_FREEZE", "sha256sum -c", "trap ", "set -euo pipefail", ".venv.next"):
+            self.assertIn(token, guide)
 
         compose = (ROOT / "deploy" / "docker-compose.werss.yml").read_text(encoding="utf-8")
         self.assertIn('"127.0.0.1:8001:8001"', compose)
@@ -99,6 +110,22 @@ class DeployConfigTests(unittest.TestCase):
         self.assertIn("UMask=0077", service)
         self.assertIn("TimeoutStartSec=1100", service)
         self.assertNotIn("flock", service)
+
+    def test_release_scopes_permissions_and_checks_rollback(self):
+        guide = (ROOT / "deploy/CLOUD_DEPLOY.md").read_text(encoding="utf-8")
+        self.assertNotRegex(guide, r"(?m)^\s*(?:sudo )?ch(?:mod|grp) -R .+ (?:/opt/sjtu-daily-reader|\.)(?:/)?\s*$")
+        self.assertIn('sudo chgrp -R radar "${code[@]}"', guide)
+        self.assertIn('sudo -u radar bash -c \'head -n 40 "$1"/out/*.preview.txt\' _ "$trial"', guide)
+        rollback, release = guide.split("### 5.1", 1)[1].split("### 5.2", 1)
+        self.assertNotIn("assert ", rollback)
+        self.assertIn("raise SystemExit(1)", rollback)
+        self.assertIn("/var/lib/sjtu-radar/last_good_sha", release)
+        self.assertRegex(release, r"if ! mv -T \.venv.next \.venv; then\s+mv -T \.venv.prev \.venv")
+        self.assertIn("sudo bash deploy/preflight_check.sh", release)
+        preflight = (ROOT / "deploy/preflight_check.sh").read_bytes()
+        self.assertNotIn(b"\r", preflight)
+        for token in (b"for dir in data logs out", b"radar:radar 700", b"sudo -u radar test -r /opt/sjtu-daily-reader/sources.json"):
+            self.assertIn(token, preflight)
 
     def test_public_files_only(self):
         deploy = ROOT / "deploy"

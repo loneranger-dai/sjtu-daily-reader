@@ -106,7 +106,7 @@ Copy-Item .env.example .env
 
 在本地编辑 `.env`，配置项见 [.env.example](.env.example)。`sources.json` 的 `gemini_enabled` 是两个引擎共用的总开关。
 
-- 默认 `LLM_PROVIDER=gemini`，填写 `GEMINI_API_KEY`，沿用 `GEMINI_MODEL` 和 `GEMINI_THINKING_LEVEL`。未知提供商会告警并回落 Gemini。
+- 默认 `LLM_PROVIDER=gemini`，填写 `GEMINI_API_KEY`，沿用 `GEMINI_MODEL` 和 `GEMINI_THINKING_LEVEL`。非空无效的 `LLM_PROVIDER` 会告警并回退本地简版（不跨供应商发送数据）。
 - 百炼使用 `LLM_PROVIDER=openai_compat` 和 `OPENAI_API_KEY`，默认直连 `https://dashscope.aliyuncs.com/compatible-mode/v1`。只将 `OPENAI_BASE_URL` 指向可信服务，它会收到密钥和模型输入。默认 `OPENAI_MODEL=qwen3.7-plus`、`OPENAI_ENABLE_THINKING=true`、`OPENAI_TIMEOUT_SEC=180`（单次读取超时上限，秒）。Pillow 将超长图片缩至 1600 像素以内，缺少 Pillow 时会跳过超过 7 MB 的图片。
 - 云端安装、预演与单写者迁移见 [腾讯云上海部署手册](deploy/CLOUD_DEPLOY.md)（当前处于实机验收阶段，暂勿直接照旧版 WeRSS 镜像切换正式生产）。
 

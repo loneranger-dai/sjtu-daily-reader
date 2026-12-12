@@ -162,6 +162,91 @@ def _map_items_to_chunks(chunks: list[str], digest_items: list, *, legacy_markdo
     return mapping
 
 
+def _sogou_entry(line: str) -> str:
+    line = " ".join(line.split())
+    return re.sub(r"^\d+\.\s+", "", line) if " · " in line else ""
+
+
+def _sogou_refs(meta: dict, markdown: str) -> dict:
+    """旧单仅有原始键，按完整条目及紧随其后的线索行恢复关联。"""
+    if isinstance(meta.get("sogou_refs"), dict):
+        return meta["sogou_refs"]
+    if not isinstance(meta.get("sogou"), list) or not meta["sogou"]:
+        return {}
+    from .report import sanitize_plain_text
+
+    labels = {}
+    for key in meta["sogou"]:
+        if not isinstance(key, str):
+            continue
+        label = sanitize_plain_text(" ".join(key.replace("::", " · ", 1).split()))
+        labels.setdefault(label, []).append(key)
+    refs = {}
+    lines = markdown.splitlines()
+    for i, line in enumerate(lines):
+        entry = _sogou_entry(line)
+        if not entry:
+            continue
+        # 旧单可在条目末尾附加全角括号备注，先匹配完整标题。
+        candidates = labels.get(entry) or [
+            key for label, keys in labels.items() for key in keys
+            if entry.startswith(label + "（") and entry.endswith("）")
+        ]
+        if len(candidates) != 1:
+            continue
+        link = re.fullmatch(r"\s*线索：\s*(https?://\S+)\s*", lines[i + 1]) if i + 1 < len(lines) else None
+        refs[candidates[0]] = {"entry": entry, "url": link[1] if link else ""}
+    return refs
+
+
+def _map_meta_to_chunks(chunks: list[str], meta: dict | None, *, legacy_markdown: str = "") -> list[list]:
+    """构建“段—元数据(水源/搜狗)”映射，支持部分分段成功时的分片级去重。"""
+    mapping: list[list] = [[] for _ in chunks]
+    if not chunks or not isinstance(meta, dict):
+        return mapping
+    links = [set(URL_TOKEN_PATTERN.findall(chunk)) for chunk in chunks]
+    legacy_marker = "（链接超长已省略，请查看本地 out 报告文件获取完整原链）"
+    if legacy_markdown and legacy_marker not in legacy_markdown:
+        positions = [i for i, chunk in enumerate(chunks) for _ in range(chunk.count(legacy_marker))]
+        omitted = [url for url in URL_TOKEN_PATTERN.findall(legacy_markdown)
+                   if _utf8_len(url) > MAX_CHUNK_BYTES - HEADER_RESERVE_BYTES
+                   and not any(url in tokens for tokens in links)]
+        if len(positions) == len(omitted):
+            for index, url in zip(positions, omitted):
+                links[index].add(url)
+    refs = _sogou_refs(meta, legacy_markdown or "\n".join(chunks))
+    entries = [set(map(_sogou_entry, chunk.splitlines())) for chunk in chunks] if refs else []
+
+    for tid in meta.get("shuiyuan") or []:
+        tid_str = str(tid).strip()
+        if not tid_str:
+            continue
+        url_pat = re.compile(rf"https?://[^\s]*shuiyuan[^\s]*/t/(?:[^/\s]+/)?{re.escape(tid_str)}(?:[/?#]|$)")
+        line_pat = re.compile(rf"原帖：\s*https?://[^\s]*/{re.escape(tid_str)}(?=[/?#\s]|$)")
+        entry = ["shuiyuan", tid_str]
+        for idx, chunk in enumerate(chunks):
+            matched = any(url_pat.search(u) for u in links[idx]) or bool(line_pat.search(chunk))
+            if matched and entry not in mapping[idx]:
+                mapping[idx].append(entry)
+
+    for sg_key in meta.get("sogou") or []:
+        ref = refs.get(sg_key) if isinstance(sg_key, str) else None
+        if not ref:
+            continue
+        url = ref["url"]
+        omitted = _omitted_link(url) if url else ""
+        entry = ["sogou", sg_key]
+        for idx, chunk in enumerate(chunks):
+            if url:
+                matched = url in links[idx] or omitted in chunk
+            else:
+                matched = ref["entry"] in entries[idx]
+            if matched and entry not in mapping[idx]:
+                mapping[idx].append(entry)
+
+    return mapping
+
+
 def _post_wecom_text(webhook_url: str, content: str, *, timeout: tuple[float, float] = (5, 10)) -> tuple[bool | None, str]:
     """显式绕过本地代理直连企微群机器人，严格校验 HTTP 2xx 且 errcode 为整数 0。"""
     session = requests.Session()
@@ -215,7 +300,8 @@ def deliver(state, digest_id: str, webhook_url: str, *, manual_retry: bool = Fal
             state.update_delivery(digest_id, "pending", "消息内容为空")
             return "pending"
         item_mapping = _map_items_to_chunks(pieces, state.digest_items_list(digest_id))
-        state.init_chunks(digest_id, pieces, item_mapping)
+        meta_mapping = _map_meta_to_chunks(pieces, state.digest_meta_dict(digest_id))
+        state.init_chunks(digest_id, pieces, item_mapping, meta_mapping)
         existing_chunks = state.get_chunks(digest_id)
 
     total = len(existing_chunks)

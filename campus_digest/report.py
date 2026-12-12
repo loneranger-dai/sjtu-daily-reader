@@ -283,7 +283,17 @@ POSTER_PRIORITY_RE = re.compile(r"期末|考试|选课|评教|四六级|缓考|�
 VACUOUS_CLAUSE_RE = re.compile(
     r"^(?:本次|本轮|该)?(?:公示|名单|通知|项目|结果){0,3}(?:中)?(?:暂未涉及|未涉及|不涉及|无相关|暂无|无特别说明|无专属|无机动|无人文).*$"
 )
-EMBEDDED_URL_RE = re.compile(r"(?:https?://|www\.)\S+|\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/\S*)?", re.IGNORECASE)
+URL_CHAR = r"""[^\s，。；、！？：（）()《》「」【】\[\]"'<>“”‘’]"""
+EMBEDDED_URL_RE = re.compile(
+    rf"(?:https?://|www\.){URL_CHAR}+"
+    rf"|(?<![A-Za-z0-9_.-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{{2,24}}"
+    rf"(?::\d+)?(?:[/?#]{URL_CHAR}*)?",
+    re.IGNORECASE,
+)
+BENIGN_FILE_EXTS = {
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "zip", "rar", "7z", "png", "jpg", "jpeg", "webp", "ics", "txt", "csv", "mp4",
+}
 DDL_ACTION_RE = re.compile(
     r"(?P<registration>(?:报名|申请|提交|预约|登记)(?:的)?(?:截止(?:日期|时间)?|截至)|(?:报名|申请|预约)(?:时间|日期))"
     r"|(?P<course>(?:选课|试选|退课|评教)(?:开启|开始|截止|结束|时间|日期))"
@@ -357,7 +367,55 @@ def _is_pure_recap(title: str) -> bool:
 
 
 def _strip_embedded_urls(text: str) -> str:
-    return compact(EMBEDDED_URL_RE.sub("", text or ""))
+    def _drop_if_url(match: re.Match) -> str:
+        token = match.group(0)
+        low = token.lower()
+        if low.startswith(("http://", "https://", "www.")):
+            return ""
+        if "/" not in token and token.count(".") == 1:
+            ext = low.rsplit(".", 1)[-1]
+            if ext in BENIGN_FILE_EXTS:
+                return token
+        return ""
+
+    return compact(EMBEDDED_URL_RE.sub(_drop_if_url, text or ""))
+
+
+def _sanitize_model_text(text: str) -> str:
+    """清洗模型自由文本：去除 Markdown 与模型自行生成的 URL（裸链、Markdown 链、尖括号链、伪造域名），保留可信纯文本。"""
+    raw = str(text or "")
+    if not raw:
+        return ""
+
+    def _unwrap_model_link(match: re.Match) -> str:
+        address = match.group(3)
+        depth = 1
+        for idx, char in enumerate(address):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    label = "" if match.group(1) else match.group(2)
+                    return label + address[idx + 1:]
+        return match.group(2) if not match.group(1) else ""
+
+    link_start = r"(?:https?://|www\.|[A-Za-z0-9-]+\.[A-Za-z])"
+    raw = re.sub(r"(!?)\[([^\]\n]*)\]\((" + link_start + r"""[^\s，。；、！？）》」\]"'<>]*)""",
+                 _unwrap_model_link, raw, flags=re.IGNORECASE)
+    raw = re.sub(r"<" + link_start + r"[^>\s]*>", "", raw, flags=re.IGNORECASE)
+    cleaned = sanitize_plain_text(raw)
+    cleaned = _strip_embedded_urls(cleaned)
+    return cleaned
+
+
+def _ocr_fact_covered_by_summary(fact: str, summary: str) -> bool:
+    """仅当海报识图提取的具体文字已原样出现在摘要中时才去重隐藏，绝不凭摘要字数盲目省略。"""
+    norm_fact = compact(fact or "")
+    norm_summary = compact(summary or "")
+    if not norm_fact or not norm_summary:
+        return False
+    return norm_fact in norm_summary
 
 
 def _source_date(match: re.Match, published: date | None, reference: date) -> date | None:
@@ -449,7 +507,7 @@ def _extract_validated_deadlines(entries: list, group_map: dict, sources: dict, 
         if not isinstance(entry, dict):
             continue
         gid = entry.get("item_id")
-        title = _strip_embedded_urls(sanitize_plain_text(str(entry.get("title") or "")))
+        title = _sanitize_model_text(str(entry.get("title") or ""))
         due_text = str(entry.get("due_date") or "").strip()
         if type(gid) is not int or gid not in group_map or not title or len(due_text) != 10:
             continue
@@ -707,6 +765,17 @@ def _build_system_prompt(slot: str, now: datetime) -> str:
 9. 近期 DDL 抽取（deadlines）：对含明确未来截止日期、考试日期或选课开启日期的重要条目（选课/评教/考试/重要报名截止），提取为 deadlines 列表（item_id 填关联 idx，title 写简短事项名，due_date 严格用 YYYY-MM-DD 格式，due_display 写易读时间如 12/14 13:00）。"""
 
 
+def _append_sogou_lead(lines: list[str], refs: dict, idx: int, lead: dict, note: str = ""):
+    key = f"{lead['account']}::{lead['title']}"
+    label = sanitize_plain_text(f"{compact(lead['account'])} · {compact(lead['title'])}")
+    entry = label + (f"（{note}）" if note else "")
+    url = (lead.get("url") or "").strip()
+    refs[key] = {"entry": entry, "url": url}
+    lines.append(f"{idx}. {entry}")
+    if url:
+        lines.append(f"   线索：{url}")
+
+
 def _render_structured_ai_digest(
     parsed: dict,
     group_map: dict[int, list],
@@ -716,11 +785,15 @@ def _render_structured_ai_digest(
     shuiyuan_allowed_ai: bool,
     poster_notes: dict | None = None,
     now: datetime | None = None,
+    published_ocr_out: set[tuple[str, str]] | None = None,
 ) -> tuple[str, list, dict]:
     """由 Python 确定性渲染纯文本并注入原始 URL；强制保护关键条目不被模型误丢，仅对实际输出链接或允许丢弃的条目记账。"""
     required_keys = ("highlights", "academic", "activities", "humanities", "dropped_ids")
     if not isinstance(parsed, dict) or any(not isinstance(parsed.get(k), list) for k in required_keys):
-        raise ValueError("Gemini JSON 缺少必填板块字段")
+        raise ValueError("模型 JSON 缺少必填板块字段")
+    for opt_key in ("poster_reads", "shuiyuan_picks", "sogou_picks", "deadlines"):
+        if opt_key in parsed and parsed[opt_key] is not None and not isinstance(parsed[opt_key], (list, tuple)):
+            raise ValueError(f"模型 JSON 字段 {opt_key} 类型异常")
 
     group_map = {
         gid: eligible for gid, rows in group_map.items()
@@ -730,10 +803,10 @@ def _render_structured_ai_digest(
     published_group_ids: set[int] = set()
     dropped_group_ids: set[int] = set()
     published_sy_ids: list[str] = []
-    published_sg_keys: list[str] = []
-    notes_by_url = {}
-    for (_, url), note in (poster_notes or {}).items():
-        notes_by_url.setdefault(url, []).append(note)
+    sogou_refs = {}
+    notes_by_url: dict[str, list[tuple[tuple[str, str], str]]] = {}
+    for (src_id, url), note in (poster_notes or {}).items():
+        notes_by_url.setdefault(url, []).append(((src_id, url), note))
 
     def urls_for_ids(item_ids: list[int], mark_published: bool) -> list[tuple[str, str]]:
         seen_urls = set()
@@ -807,8 +880,10 @@ def _render_structured_ai_digest(
     if valid_highlights:
         lines.append("【⚡ 本轮必看重点】")
         for idx, h in enumerate(valid_highlights[:3], 1):
-            summary = sanitize_plain_text(str(h.get("summary", "")))
+            summary = _sanitize_model_text(str(h.get("summary", "")))
             urls = urls_for_ids(h.get("item_ids") or [], mark_published=False)
+            if not summary:
+                continue
             lines.append(f"{idx}. {summary}")
             for _, u in urls[:2]:
                 lines.append(f"   原文：{u}")
@@ -825,10 +900,13 @@ def _render_structured_ai_digest(
             lines.append("本轮无新增相关事项。")
         else:
             for idx, entry in enumerate(entries, 1):
-                title = sanitize_plain_text(str(entry.get("title", "")))
-                summary = sanitize_plain_text(str(entry.get("summary", "")))
-                me_note = _clean_role_note(str(entry.get("me_note") or ""))
-                shss_note = _clean_role_note(str(entry.get("shss_note") or ""))
+                title = _sanitize_model_text(str(entry.get("title", "")))
+                if not title:
+                    first_gid = entry["item_ids"][0]
+                    title = sanitize_plain_text(compact(group_map[first_gid][0].title))
+                summary = _sanitize_model_text(str(entry.get("summary", "")))
+                me_note = _sanitize_model_text(_clean_role_note(str(entry.get("me_note") or "")))
+                shss_note = _sanitize_model_text(_clean_role_note(str(entry.get("shss_note") or "")))
                 urls = urls_for_ids(entry.get("item_ids") or [], mark_published=True)
                 lines.append(f"{idx}. {title}")
                 if summary:
@@ -838,11 +916,15 @@ def _render_structured_ai_digest(
                 if shss_note:
                     lines.append(f"   人文：{shss_note}")
                 for src_name, u in urls:
-                    for note in notes_by_url.get(u, ()):
-                        # 当要点里已经由 Gemini 充分总结海报内容时，不再重复打印冗长的“海报补识：...”
-                        if note.startswith("海报补识：") and len(summary) >= 35 and "系统保护补列" not in summary:
-                            continue
-                        lines.append("   " + (note[:118] + "…" if len(note) > 120 else note))
+                    for item_key, note in notes_by_url.get(u, ()):
+                        if note.startswith("海报补识："):
+                            fact_body = note[len("海报补识："):].strip()
+                            if not _ocr_fact_covered_by_summary(fact_body, summary):
+                                lines.append("   " + note)
+                            if published_ocr_out is not None:
+                                published_ocr_out.add(item_key)
+                        else:
+                            lines.append("   " + (note[:118] + "…" if len(note) > 120 else note))
                     lines.append(f"   {src_name}：{u}")
         lines.append("")
 
@@ -857,7 +939,7 @@ def _render_structured_ai_digest(
                 t = topic_map[tid]
                 rendered_sy += 1
                 published_sy_ids.append(str(tid))
-                summary = sanitize_plain_text(str(pick.get("summary", "")))
+                summary = _sanitize_model_text(str(pick.get("summary", "")))
                 lines.append(f"{rendered_sy}. {clean_discourse_emoji(compact(t['title']))}（赞{t.get('like_count', 0)}/评{t.get('posts_count', 0)}）")
                 if summary:
                     lines.append(f"   看点：{summary}")
@@ -880,34 +962,124 @@ def _render_structured_ai_digest(
             lines.append("【🔭 全校新号线索（搜狗 24h）】")
             for idx, p in enumerate(list(valid_sogou.values())[:5], 1):
                 lead = sogou_leads[p["idx"] - 1]
-                published_sg_keys.append(f"{lead['account']}::{lead['title']}")
-                note = sanitize_plain_text(str(p.get("note", "")))
-                lines.append(f"{idx}. {compact(lead['account'])} · {compact(lead['title'])}" + (f"（{note}）" if note else ""))
-                if lead.get("url"):
-                    lines.append(f"   线索：{lead['url']}")
+                note = _sanitize_model_text(str(p.get("note", "")))
+                _append_sogou_lead(lines, sogou_refs, idx, lead, note)
             lines.append("")
 
     extracted_deadlines = _extract_validated_deadlines(parsed.get("deadlines") or [], group_map, sources, now)
 
     accounted = published_group_ids | dropped_group_ids
     included_items = [item for gid in sorted(accounted) for item in group_map[gid]]
-    meta_seen = {"shuiyuan": published_sy_ids, "sogou": published_sg_keys, "deadlines": extracted_deadlines}
+    meta_seen = {"shuiyuan": published_sy_ids, "sogou": list(sogou_refs), "deadlines": extracted_deadlines}
+    if sogou_refs:
+        meta_seen["sogou_refs"] = sogou_refs
     return "\n".join(lines).strip(), included_items, meta_seen
 
 
+DELIVERY_RESERVE_SECONDS = 50.0
+MAX_POSTER_PIXELS = 32_000_000
+
+
 def get_llm_provider() -> str:
-    provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower() or "gemini"
-    if provider not in {"gemini", "openai_compat"}:
-        logging.warning("未知 LLM_PROVIDER，回落 Gemini")
+    raw = os.getenv("LLM_PROVIDER", "").strip().lower()
+    if not raw:
         return "gemini"
-    return provider
+    if raw not in {"gemini", "openai_compat"}:
+        logging.warning("无效 LLM_PROVIDER=%r，已停用外部大模型并回退本地简版（不跨供应商回退）", raw)
+        return "invalid"
+    return raw
 
 
 def is_ai_configured(config: dict) -> bool:
     if not config.get("gemini_enabled", True):
         return False
-    key = "OPENAI_API_KEY" if get_llm_provider() == "openai_compat" else "GEMINI_API_KEY"
+    provider = get_llm_provider()
+    if provider == "invalid":
+        return False
+    key = "OPENAI_API_KEY" if provider == "openai_compat" else "GEMINI_API_KEY"
     return bool(os.getenv(key, "").strip())
+
+
+def _validate_openai_base_url(raw: str) -> str:
+    base = (raw or "").strip() or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    parsed = urlsplit(base)
+    allow_insecure = os.getenv("OPENAI_ALLOW_INSECURE_HTTP", "").strip().lower() in {"1", "true", "yes"}
+    scheme_ok = parsed.scheme == "https" or (
+        allow_insecure and parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
+    )
+    if (
+        not scheme_ok
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("OPENAI_BASE_URL 格式或协议不合法")
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")]
+    return f"{parsed.scheme}://{parsed.netloc}{path}/chat/completions"
+
+
+def _validate_ai_digest_payload(parsed, *, require_poster_reads: bool = False) -> dict:
+    if not isinstance(parsed, dict):
+        raise ValueError("模型返回顶层不是 JSON 对象")
+    required = ("highlights", "academic", "activities", "humanities", "dropped_ids")
+    if require_poster_reads:
+        required = (*required, "poster_reads")
+    for key in required:
+        if not isinstance(parsed.get(key), list):
+            raise ValueError(f"模型 JSON 缺少必填数组字段: {key}")
+    for opt_key in ("poster_reads", "shuiyuan_picks", "sogou_picks", "deadlines"):
+        if opt_key in parsed and parsed[opt_key] is not None and not isinstance(parsed[opt_key], list):
+            raise ValueError(f"模型 JSON 可选字段类型异常: {opt_key}")
+    if any(type(x) is not int for x in parsed["dropped_ids"]):
+        raise ValueError("dropped_ids 元素必须为整数")
+    for h in parsed["highlights"]:
+        if (
+            not isinstance(h, dict)
+            or not isinstance(h.get("item_ids"), list)
+            or any(type(x) is not int for x in h["item_ids"])
+            or not isinstance(h.get("summary"), str)
+        ):
+            raise ValueError("highlights 元素结构异常")
+    for sec in ("academic", "activities", "humanities"):
+        for item in parsed[sec]:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("item_ids"), list)
+                or any(type(x) is not int for x in item["item_ids"])
+                or not isinstance(item.get("title"), str)
+                or not isinstance(item.get("summary"), str)
+            ):
+                raise ValueError(f"{sec} 元素结构异常")
+            for note_key in ("me_note", "shss_note"):
+                val = item.get(note_key)
+                if val is not None and not isinstance(val, str):
+                    raise ValueError(f"{sec}.{note_key} 必须为字符串")
+    for pr in parsed.get("poster_reads") or []:
+        if not isinstance(pr, dict) or type(pr.get("poster_id")) is not int or not isinstance(pr.get("details"), str):
+            raise ValueError("poster_reads 元素结构异常")
+    for sp in parsed.get("shuiyuan_picks") or []:
+        if not isinstance(sp, dict) or type(sp.get("topic_id")) is not int or not isinstance(sp.get("summary"), str):
+            raise ValueError("shuiyuan_picks 元素结构异常")
+    for sg in parsed.get("sogou_picks") or []:
+        if not isinstance(sg, dict) or type(sg.get("idx")) is not int:
+            raise ValueError("sogou_picks 元素结构异常")
+        if sg.get("note") is not None and not isinstance(sg.get("note"), str):
+            raise ValueError("sogou_picks.note 必须为字符串")
+    for dl in parsed.get("deadlines") or []:
+        if (
+            not isinstance(dl, dict)
+            or type(dl.get("item_id")) is not int
+            or not isinstance(dl.get("title"), str)
+            or not isinstance(dl.get("due_date"), str)
+        ):
+            raise ValueError("deadlines 元素结构异常")
+        if dl.get("due_display") is not None and not isinstance(dl.get("due_display"), str):
+            raise ValueError("deadlines.due_display 必须为字符串")
+    return parsed
 
 
 def normalize_strict_schema(schema: dict) -> dict:
@@ -932,7 +1104,7 @@ def normalize_strict_schema(schema: dict) -> dict:
 
 def _prepare_openai_image(mime: str, raw: bytes) -> tuple[str, bytes] | None:
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         if len(raw) > 7_000_000:
             logging.warning("未安装 Pillow，跳过超大海报")
@@ -941,48 +1113,82 @@ def _prepare_openai_image(mime: str, raw: bytes) -> tuple[str, bytes] | None:
 
     try:
         with Image.open(BytesIO(raw)) as image:
-            if image.width * image.height > Image.MAX_IMAGE_PIXELS:
+            pixel_limit = min(MAX_POSTER_PIXELS, Image.MAX_IMAGE_PIXELS or MAX_POSTER_PIXELS)
+            if image.width * image.height > pixel_limit:
                 raise ValueError("海报像素过多")
-            if max(image.size) <= 1600 and len(raw) <= 7_000_000:
+            exif = image.getexif()
+            orientation = exif.get(274, 1) if exif else 1
+            if max(image.size) <= 1600 and len(raw) <= 7_000_000 and orientation == 1:
                 image.load()
                 return mime, raw
+            image = ImageOps.exif_transpose(image)
             image.thumbnail((1600, 1600))
+            if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+                rgba = image.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            else:
+                rgb = image.convert("RGB")
             output = BytesIO()
-            image.convert("RGB").save(output, "JPEG", quality=85)
+            rgb.save(output, "JPEG", quality=85)
             return "image/jpeg", output.getvalue()
     except (Image.DecompressionBombError, OSError, ValueError, SyntaxError):
         logging.warning("跳过损坏或像素过大的海报")
         return None
 
 
-def _call_openai_compat_digest(model, api_key, thinking, prompt, contents, deadline):
-    base = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/") or "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    url = base.removesuffix("/chat/completions") + "/chat/completions"
+def _call_openai_compat_digest(
+    model, api_key, thinking, prompt, contents, deadline, *, delivery_reserve: float = DELIVERY_RESERVE_SECONDS
+):
+    url = _validate_openai_base_url(os.getenv("OPENAI_BASE_URL", ""))
     timeout = float(os.getenv("OPENAI_TIMEOUT_SEC", "").strip() or "180")
     schema = normalize_strict_schema(GEMINI_DIGEST_SCHEMA)
+    has_images = any(isinstance(part, dict) and part.get("type") == "image_url" for part in contents)
+    schema_system = (
+        prompt
+        + "\n严格按以下 JSON Schema 输出纯 JSON 对象（不要输出额外说明，无内容用空数组或空字符串）：\n"
+        + json.dumps(schema, ensure_ascii=False)
+    )
+    if has_images:
+        # 阿里云百炼等多模态兼容接口对含图请求的 json_schema 会静默降级为 json_object，首轮即内嵌完整 Schema
+        response_format = {"type": "json_object"}
+        system_content = schema_system
+    else:
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {"name": "sjtu_digest", "strict": True, "schema": schema},
+        }
+        system_content = prompt + "\n严格按指定结构输出 JSON，无内容用空数组或空字符串。"
+
     body = {
         "model": model,
         "messages": [
-            {"role": "system", "content": prompt + "\n严格按指定结构输出 JSON，无内容用空数组或空字符串。"},
+            {"role": "system", "content": system_content},
             {"role": "user", "content": contents},
         ],
         "temperature": 0.2,
         "enable_thinking": thinking,
-        "response_format": {"type": "json_schema", "json_schema": {
-            "name": "sjtu_digest", "strict": True, "schema": schema,
-        }},
+        "response_format": response_format,
     }
     delays = iter((4, 12))
+    format_repaired = False
+    retry_floor = max(120.0, delivery_reserve + 60.0)
     with requests.Session() as session:
         session.trust_env = False
         while True:
             remaining = float("inf") if deadline is None else deadline - monotonic()
-            if remaining < 35:
-                raise TimeoutError("推理预算不足")
+            budget = remaining - delivery_reserve
+            if budget < 20.0:
+                raise TimeoutError("推理预算不足，保留投递时间")
+            connect_t = min(15.0, budget / 3.0, budget - 15.0)
+            read_t = min(timeout, budget - connect_t)
+            if read_t < 15.0:
+                raise TimeoutError("推理读取预算不足，保留投递时间")
             try:
                 response = session.post(
                     url, json=body, headers={"Authorization": f"Bearer {api_key}"},
-                    timeout=(15, min(timeout, max(15.0, remaining - 20.0))), allow_redirects=False,
+                    timeout=(connect_t, read_t), allow_redirects=False,
                 )
             except (requests.ReadTimeout, requests.ConnectTimeout):
                 wait = next(delays, None)
@@ -990,29 +1196,70 @@ def _call_openai_compat_digest(model, api_key, thinking, prompt, contents, deadl
                 status = response.status_code
                 if status == 200:
                     result = response.json()
-                    usage = result.get("usage") or {}
-                    logging.info("OpenAI 兼容推理 prompt_tokens=%d completion_tokens=%d",
-                                 int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
-                    return json.loads(result["choices"][0]["message"]["content"])
+                    if not isinstance(result, dict):
+                        raise ValueError("兼容端点响应体不是 JSON 对象")
+                    usage = result.get("usage")
+                    if isinstance(usage, dict):
+                        try:
+                            pt = int(usage.get("prompt_tokens") or 0)
+                            ct = int(usage.get("completion_tokens") or 0)
+                            logging.info("OpenAI 兼容推理 prompt_tokens=%d completion_tokens=%d", pt, ct)
+                        except (TypeError, ValueError, OverflowError):
+                            logging.warning("OpenAI 兼容推理 usage 字段格式异常，已忽略统计")
+                    choices = result.get("choices")
+                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                        raise ValueError("兼容端点响应缺少有效 choices")
+                    choice = choices[0]
+                    finish_reason = choice.get("finish_reason")
+                    if finish_reason is not None and finish_reason != "stop":
+                        raise ValueError(f"模型响应异常终止（finish_reason={finish_reason}）")
+                    message = choice.get("message")
+                    content = message.get("content") if isinstance(message, dict) else None
+                    if not isinstance(content, str) or not content.strip():
+                        raise ValueError("兼容端点未返回有效 content 文本")
+                    try:
+                        parsed = json.loads(content)
+                        return _validate_ai_digest_payload(parsed, require_poster_reads=True)
+                    except ValueError as err:
+                        if format_repaired or (deadline is not None and deadline - monotonic() < retry_floor):
+                            raise
+                        format_repaired = True
+                        logging.warning("兼容端点返回结构异常（%s），尝试一次格式修复", err)
+                        body = {
+                            **body,
+                            "response_format": {"type": "json_object"},
+                            "messages": [
+                                {
+                                    "role": "system",
+                                    "content": schema_system + "\n注意：上一轮输出结构不符合要求，请严格补齐 highlights、academic、activities、humanities、dropped_ids、poster_reads 等全部数组字段及正确类型，仅输出纯 JSON。",
+                                },
+                                body["messages"][1],
+                            ],
+                        }
+                        continue
                 if (status == 400 and body["response_format"]["type"] == "json_schema"
                         and re.search(r"response_format|json_schema", response.text, re.I)):
-                    if deadline is not None and deadline - monotonic() < 120:
+                    if deadline is not None and deadline - monotonic() < retry_floor:
                         raise TimeoutError("格式降级预算不足")
                     logging.warning("兼容端点拒绝 JSON Schema，改用 json_object")
-                    body = {**body, "response_format": {"type": "json_object"},
-                            "messages": [{"role": "system", "content": prompt + "\n输出 JSON，结构为 "
-                                          + json.dumps(schema, ensure_ascii=False)}, body["messages"][1]]}
+                    body = {
+                        **body,
+                        "response_format": {"type": "json_object"},
+                        "messages": [{"role": "system", "content": schema_system}, body["messages"][1]],
+                    }
                     continue
                 if status != 429 and not 500 <= status < 600:
                     raise requests.HTTPError(f"HTTP {status}")
                 wait = next(delays, None)
-            if wait is None or (deadline is not None and deadline - monotonic() - wait < 120):
+            if wait is None or (deadline is not None and deadline - monotonic() - wait < retry_floor):
                 raise TimeoutError("兼容端点重试次数或预算不足")
             logging.warning("兼容端点暂时不可用，%d 秒后重试", wait)
             sleep(wait)
 
 
-def _call_google_digest(model, api_key, thinking_level, prompt, contents, deadline):
+def _call_google_digest(
+    model, api_key, thinking_level, prompt, contents, deadline, *, delivery_reserve: float = DELIVERY_RESERVE_SECONDS
+):
     from google import genai
     from google.genai import types
 
@@ -1027,16 +1274,16 @@ def _call_google_digest(model, api_key, thinking_level, prompt, contents, deadli
         response_json_schema=GEMINI_DIGEST_SCHEMA,
         temperature=0.2,
     )
-    proxy_wait = 15.0 if deadline is None else max(0.0, min(15.0, deadline - monotonic() - 60.0))
+    proxy_wait = 15.0 if deadline is None else max(0.0, min(15.0, deadline - monotonic() - delivery_reserve - 20.0))
     if proxy_wait > 0:
         _wait_local_proxy_ready(max_wait=proxy_wait)
     response = None
     retry_delays = (10, 20, 30)
     for attempt_idx in range(len(retry_delays) + 1):
-        remaining = 110.0 if deadline is None else deadline - monotonic()
-        if remaining < 30.0:
+        remaining = 140.0 if deadline is None else deadline - monotonic()
+        if remaining < delivery_reserve + 15.0:
             raise TimeoutError("整轮运行预算不足，停止 Gemini 重试以保障投递")
-        req_timeout_ms = int(min(90.0, remaining - 20.0) * 1000)
+        req_timeout_ms = int(min(90.0, max(15.0, remaining - delivery_reserve)) * 1000)
         try:
             with genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=req_timeout_ms)) as client:
                 response = client.models.generate_content(
@@ -1049,13 +1296,13 @@ def _call_google_digest(model, api_key, thinking_level, prompt, contents, deadli
             err_name = type(exc).__name__
             if err_name in TRANSIENT_GEMINI_ERRORS and attempt_idx < len(retry_delays):
                 wait_sec = retry_delays[attempt_idx]
-                if deadline is not None and monotonic() + wait_sec + 30.0 >= deadline:
+                if deadline is not None and monotonic() + wait_sec + delivery_reserve + 15.0 >= deadline:
                     raise
                 logging.warning("Gemini 连接异常（%s），%d 秒后重试第 %d 次", err_name, wait_sec, attempt_idx + 1)
                 sleep(wait_sec)
                 continue
             raise
-    return json.loads(response.text or "{}")
+    return _validate_ai_digest_payload(json.loads(response.text or "{}"))
 
 
 def build_gemini_digest(
@@ -1071,7 +1318,10 @@ def build_gemini_digest(
     deadline: float | None = None,
 ) -> tuple[str | None, list | None, dict | None, list, list, str]:
     """返回 (text, included_items, meta_seen, ocr_done_items, ocr_pending_items, status)。"""
-    compat = get_llm_provider() == "openai_compat"
+    provider = get_llm_provider()
+    if provider == "invalid":
+        return None, None, None, [], [], "本地简版（LLM_PROVIDER 配置无效）"
+    compat = provider == "openai_compat"
     engine = "OpenAI 兼容引擎" if compat else "Gemini"
     if not config.get("gemini_enabled", True):
         return None, None, None, [], [], f"本地简版（{engine} 已关闭）"
@@ -1163,6 +1413,9 @@ def build_gemini_digest(
     if not payload_items and not (shuiyuan_topics and shuiyuan_allowed_ai) and not sogou_leads:
         return None, None, None, [], [], "本地简版（无可提交给 AI 的新增条目）"
 
+    estimated_extra_chunks = max(0, (len(payload_items) + len(shuiyuan_topics) + len(sogou_leads)) // 8)
+    delivery_reserve = min(90.0, DELIVERY_RESERVE_SECONDS + estimated_extra_chunks * 4.0)
+
     try:
         request_data = {
             "slot": slot,
@@ -1189,14 +1442,14 @@ def build_gemini_digest(
         total_img_bytes = 0
         sent_posters = {}
         for poster_id, (idx, row) in enumerate(poster_jobs, 1):
-            if deadline is not None and monotonic() >= deadline - 120.0:
+            if deadline is not None and monotonic() >= deadline - max(120.0, delivery_reserve + 60.0):
                 break
             if poster_count >= max_total_imgs or total_img_bytes >= 8_000_000:
                 break
             budget = min(max_per_item, max_total_imgs - poster_count)
             downloaded = download_poster_images(
                 row.images, max_images=budget, max_batch_bytes=8_000_000 - total_img_bytes,
-                deadline=deadline - 120.0 if deadline is not None else None,
+                deadline=deadline - max(120.0, delivery_reserve + 60.0) if deadline is not None else None,
             )
             total_img_bytes += sum(len(raw) for _, raw in downloaded)
             if compat:
@@ -1208,6 +1461,10 @@ def build_gemini_digest(
             contents.extend(downloaded)
             poster_count += len(downloaded)
 
+        minimum_request = 20.0 if compat else 15.0
+        if deadline is not None and deadline - monotonic() < delivery_reserve + minimum_request:
+            raise TimeoutError("图片预处理后推理预算不足，保留投递时间")
+
         prompt = _build_system_prompt(slot, now)
         if compat:
             parts = []
@@ -1218,32 +1475,41 @@ def build_gemini_digest(
                     mime, raw = part
                     encoded = b64encode(raw).decode("ascii")
                     parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
-            parsed = _call_openai_compat_digest(model, api_key, thinking_level == "true", prompt, parts, deadline)
+            parsed = _call_openai_compat_digest(
+                model, api_key, thinking_level == "true", prompt, parts, deadline, delivery_reserve=delivery_reserve
+            )
         else:
-            parsed = _call_google_digest(model, api_key, thinking_level, prompt, contents, deadline)
-        facts = {}
+            parsed = _call_google_digest(
+                model, api_key, thinking_level, prompt, contents, deadline, delivery_reserve=delivery_reserve
+            )
+        facts: dict[tuple[str, str], str] = {}
         for read in parsed.get("poster_reads") or []:
             if not isinstance(read, dict) or type(read.get("poster_id")) is not int:
                 continue
             row = sent_posters.get(read["poster_id"])
             details = read.get("details")
             if row and isinstance(details, str):
-                detail = sanitize_plain_text(compact(details))
+                detail = _sanitize_model_text(compact(details))
                 if detail and not re.fullmatch(r"(?:详情|具体信息)?(?:请|详)?见(?:原文|海报|图片)[。！!]?|(?:未能|无法|未)识别.*|未知|待补识", detail):
-                    facts[(row.source_id, row.url)] = detail
+                    key_pair = (row.source_id, row.url)
+                    previous = facts.get(key_pair, "")
+                    if detail not in previous:
+                        facts[key_pair] = detail if previous in detail else f"{previous}；{detail}"
         group_map = {gid: rows for gid, rows in group_map.items()
                      if any((r.source_id, r.url) not in reported or (r.source_id, r.url) in facts for r in rows)}
         poster_notes = {(r.source_id, r.url): ("海报补识：" + facts[(r.source_id, r.url)]
                         if (r.source_id, r.url) in facts else "海报细节待补识")
                         for gid, r in poster_jobs if gid in group_map}
+        published_ocr: set[tuple[str, str]] = set()
         rendered_text, included_items, meta_seen = _render_structured_ai_digest(
-            parsed, group_map, sources, shuiyuan_topics, sogou_leads, shuiyuan_allowed_ai, poster_notes, now=now
+            parsed, group_map, sources, shuiyuan_topics, sogou_leads, shuiyuan_allowed_ai,
+            poster_notes, now=now, published_ocr_out=published_ocr,
         )
         if not rendered_text:
             raise ValueError("AI 渲染结果为空")
-        ocr_done_items = [r for r in included_items if (r.source_id, r.url) in facts]
+        ocr_done_items = [r for r in included_items if (r.source_id, r.url) in facts and (r.source_id, r.url) in published_ocr]
         ocr_pending_items = [r for r in included_items if (r.source_id, r.url) in poster_notes
-                             and (r.source_id, r.url) not in facts]
+                             and (r.source_id, r.url) not in published_ocr]
         img_note = f" + 已提取 {len(ocr_done_items)} 条海报信息" if poster_count else ""
         return rendered_text, included_items, meta_seen, ocr_done_items, ocr_pending_items, f"{model}（thinking={thinking_level}{img_note}）"
     except Exception as error:
@@ -1263,7 +1529,7 @@ def _render_local_fallback(
     included = []
     poster_pending = []
     published_sy_ids: list[str] = []
-    published_sg_keys: list[str] = []
+    sogou_refs = {}
 
     filtered_groups = [
         (eligible, changed) for rows, changed in groups
@@ -1336,12 +1602,11 @@ def _render_local_fallback(
     if sogou_leads:
         lines.extend(["", "【🔭 全校新号线索（搜狗 24h）】"])
         for idx, lead in enumerate(sogou_leads[:8], 1):
-            published_sg_keys.append(f"{lead['account']}::{lead['title']}")
-            lines.append(f"{idx}. {compact(lead['account'])} · {compact(lead['title'])}")
-            if lead.get("url"):
-                lines.append(f"   线索：{lead['url']}")
+            _append_sogou_lead(lines, sogou_refs, idx, lead)
 
-    meta_seen = {"shuiyuan": published_sy_ids, "sogou": published_sg_keys}
+    meta_seen = {"shuiyuan": published_sy_ids, "sogou": list(sogou_refs)}
+    if sogou_refs:
+        meta_seen["sogou_refs"] = sogou_refs
     return lines, included, meta_seen, poster_pending
 
 

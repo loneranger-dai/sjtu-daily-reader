@@ -344,7 +344,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     sogou_status = ""
 
     if not args.report_only:
-        deadline = min(monotonic() + COLLECTION_BUDGET_SECONDS, slot_deadline - 20.0)
+        deadline = min(monotonic() + COLLECTION_BUDGET_SECONDS, slot_deadline - 60.0)
         include_sy = slot_cfg.get("include_shuiyuan", slot == "evening")
         include_sg = slot_cfg.get("include_sogou", slot == "evening") and config.get("sogou_enabled", True)
         # Keep time for the local feeds and evening-only sources even when a website stalls.
@@ -421,6 +421,14 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     return attempt(state, digest_id, webhook, now, deadline=slot_deadline)
 
 
+def _migration_blocks(args) -> bool:
+    frozen = os.getenv("MIGRATION_FREEZE", "").strip().lower() in {"1", "true", "yes", "on"}
+    if frozen and (args.once or args.send_test or args.retry_delivery):
+        logging.error("已启用 MIGRATION_FREEZE，禁止 --once、--send-test 与 --retry-delivery")
+        return True
+    return False
+
+
 def run(args, config: dict, now: datetime, state: State, *, deadline: float | None = None):
     deadline = monotonic() + RUN_BUDGET_SECONDS if deadline is None else deadline
     today = now.date().isoformat()
@@ -438,6 +446,8 @@ def run(args, config: dict, now: datetime, state: State, *, deadline: float | No
             _refresh_deadlines_ics(state, now)
         logging.info("%s · 人工核对为%s", digest_id, DELIVERY_LABELS[args.resolve_delivery])
         return 0
+    if _migration_blocks(args):
+        return 2
     if args.send_test:
         probe = f"test-{today}"
         if not state.delivery(probe):
@@ -523,6 +533,8 @@ def main() -> int:
     if getattr(args, "werss_base_url", None):
         os.environ["WERSS_BASE_URL"] = args.werss_base_url
     config = json.loads((ROOT / "sources.json").read_text(encoding="utf-8-sig"))
+    if _migration_blocks(args):
+        return 2
     publish_env = os.getenv("PUBLISH_ENABLED", "").strip().lower()
     if publish_env in {"1", "true", "yes", "on"}:
         config["publish_enabled"] = True

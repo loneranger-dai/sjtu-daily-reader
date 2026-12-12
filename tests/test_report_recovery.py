@@ -26,6 +26,7 @@ class ReportRecoveryTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, LLM_PROVIDER="gemini", GEMINI_API_KEY="offline"))
         client = self.enterContext(patch("google.genai.Client"))
         self.generate = client.return_value.__enter__.return_value.models.generate_content
+        self.enterContext(patch("campus_digest.report._wait_local_proxy_ready"))
         self.download = self.enterContext(patch("campus_digest.report.download_poster_images",
                                                 return_value=[("image/png", b"mock-image")]))
 
@@ -63,6 +64,31 @@ class ReportRecoveryTests(unittest.TestCase):
         self.assertIn("地点为图书馆三楼", body)
         self.assertIn(self.poster.url, body)
         self.assertEqual((included, pending, done), ([self.poster], [], [self.poster]))
+
+    def test_long_ocr_suffix_and_duplicate_reads_survive_until_final_receipt(self):
+        from campus_digest.delivery import split_utf8_chunks
+
+        self.reported()
+        full = "报名材料须齐全" * 110 + "，12月15日17:00截止"
+        self.response()
+        data = json.loads(self.generate.return_value.text)
+        data["poster_reads"] = [{"poster_id": 1, "details": detail}
+                                for detail in ("报名材料", full, "材料须齐全", "地点为图书馆", "地点为图书馆")]
+        self.generate.return_value.text = json.dumps(data)
+        title, body, items, meta, pending, done = render(self.state, CONFIG, NOW, use_model=True)
+        self.assertIn("海报补识：" + full + "；地点为图书馆", body)
+        self.assertEqual(body.count("地点为图书馆"), 1)
+        self.assertEqual((done, pending), ([self.poster], []))
+        chunks = split_utf8_chunks(body)
+        self.assertTrue(all(len(chunk.encode()) <= 1900 for chunk in chunks))
+        self.assertTrue(any("12月15日17:00截止" in chunk for chunk in chunks[1:]))
+        self.state.save_digest("evening", title, body, items, True, meta, ocr_done=done)
+        self.state.init_chunks("evening", chunks)
+        for i in range(len(chunks)):
+            self.assertTrue(self.state.is_poster_pending(self.poster))
+            self.state.update_chunk("evening", i, "submitted", "")
+        self.state.update_delivery("evening", "submitted", "")
+        self.assertFalse(self.state.is_poster_pending(self.poster))
 
     def test_new_poster_without_recognition_marks_pending(self):
         self.response()
@@ -154,6 +180,7 @@ class ReportRecoveryTests(unittest.TestCase):
         self.assertNotIn("**通知**", body)
         self.assertEqual(body.count(leads[0]["url"]), 1)
         self.assertEqual(len(seen["sogou"]), 1)
+        self.assertEqual(seen["sogou_refs"]["号::**通知**"], {"entry": "号 · 通知", "url": leads[0]["url"]})
 
     def test_pure_recap_filter_blocks_tuanri_and_summary_but_keeps_action(self):
         from dataclasses import replace

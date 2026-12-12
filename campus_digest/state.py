@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from .types import Item, deadline_expired
-from .delivery import URL_TOKEN_PATTERN, _map_items_to_chunks
+from .delivery import URL_TOKEN_PATTERN, _map_items_to_chunks, _map_meta_to_chunks, _sogou_refs
 
 
 @contextmanager
@@ -106,6 +106,7 @@ class State:
                 status TEXT NOT NULL DEFAULT 'pending',
                 detail TEXT NOT NULL DEFAULT '',
                 item_keys TEXT NOT NULL DEFAULT '[]',
+                meta_keys TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY (digest_id, chunk_index)
             );
             CREATE TABLE IF NOT EXISTS slot_queue (
@@ -163,7 +164,10 @@ class State:
             oc_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(outbox_chunks)")}
             if "item_keys" not in oc_cols:
                 self.db.execute("ALTER TABLE outbox_chunks ADD COLUMN item_keys TEXT NOT NULL DEFAULT '[]'")
-            if "item_keys" not in oc_cols or self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
+            if "meta_keys" not in oc_cols:
+                self.db.execute("ALTER TABLE outbox_chunks ADD COLUMN meta_keys TEXT NOT NULL DEFAULT '[]'")
+            user_ver = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if "item_keys" not in oc_cols or user_ver < 1:
                 for digest_id, markdown in self.db.execute(
                     "SELECT id, markdown FROM digests WHERE id IN (SELECT digest_id FROM outbox_chunks)"
                 ):
@@ -175,7 +179,23 @@ class State:
                         "UPDATE outbox_chunks SET item_keys=? WHERE digest_id=? AND chunk_index=?",
                         ((json.dumps(keys), digest_id, row["chunk_index"]) for row, keys in zip(chunks, mapping)),
                     )
-                self.db.execute("PRAGMA user_version=1")
+            # v2 的搜狗子串匹配可能误绑分片。按原始正文重算，保留每段回执。
+            if "meta_keys" not in oc_cols or user_ver < 3:
+                for digest_id, markdown in self.db.execute(
+                    "SELECT id, markdown FROM digests WHERE id IN (SELECT digest_id FROM outbox_chunks)"
+                ):
+                    meta_dict = self.digest_meta_dict(digest_id)
+                    chunks = self.get_chunks(digest_id)
+                    meta_mapping = _map_meta_to_chunks(
+                        [r["content"] for r in chunks], meta_dict, legacy_markdown=markdown
+                    )
+                    self.db.executemany(
+                        "UPDATE outbox_chunks SET meta_keys=? WHERE digest_id=? AND chunk_index=?",
+                        ((json.dumps(keys, ensure_ascii=False), digest_id, row["chunk_index"])
+                         for row, keys in zip(chunks, meta_mapping)),
+                    )
+                if user_ver < 3:
+                    self.db.execute("PRAGMA user_version=3")
             meta_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(digest_meta)")}
             if "poster_json" not in meta_cols:
                 self.db.execute("ALTER TABLE digest_meta ADD COLUMN poster_json TEXT NOT NULL DEFAULT '{}'")
@@ -368,6 +388,22 @@ class State:
             "SELECT source_id, url, version FROM digest_items WHERE digest_id=?", (digest_id,)
         ).fetchall()
 
+    def digest_meta_dict(self, digest_id: str) -> dict:
+        row = self.db.execute("SELECT meta_json FROM digest_meta WHERE digest_id=?", (digest_id,)).fetchone()
+        if not row or not row["meta_json"]:
+            return {}
+        try:
+            parsed = json.loads(row["meta_json"])
+            if not isinstance(parsed, dict):
+                return {}
+            if parsed.get("sogou") and "sogou_refs" not in parsed:
+                digest = self.db.execute("SELECT markdown FROM digests WHERE id=?", (digest_id,)).fetchone()
+                if digest:
+                    parsed["sogou_refs"] = _sogou_refs(parsed, digest["markdown"])
+            return parsed
+        except ValueError:
+            return {}
+
     def commit_digest_meta(self, digest_id: str, now: datetime):
         with self.db:
             self._apply_digest_meta(digest_id, now)
@@ -384,7 +420,7 @@ class State:
             if kind == "deadlines":
                 if isinstance(keys, list):
                     self._upsert_deadlines_in_tx(keys, now, sequence=row["sequence"])
-            elif isinstance(keys, list) and keys:
+            elif kind in ("shuiyuan", "sogou") and isinstance(keys, list) and keys:
                 self.db.executemany(
                     "INSERT OR IGNORE INTO seen_meta VALUES (?, ?, ?)",
                     ((kind, str(key), now.isoformat()) for key in keys),
@@ -599,14 +635,25 @@ class State:
                     self._apply_digest_meta(digest_id, datetime.now().astimezone())
 
     def later_chunk_coverage(self, digest_id: str, chunk) -> str:
-        """后单已有确切版本回执才能取代旧单中完全重合的待发段。"""
-        keys = json.loads(chunk["item_keys"])
-        if not keys:
+        """后单已有确切版本/元数据回执才能取代旧单中完全重合的待发段。"""
+        keys = json.loads(chunk["item_keys"] or "[]")
+        mkeys = json.loads(chunk["meta_keys"] or "[]") if "meta_keys" in chunk.keys() else []
+        if not keys and not mkeys:
             return "none"
-        extra_links = set(URL_TOKEN_PATTERN.findall(chunk["content"])) - {key[1] for key in keys}
-        # 独立的论坛/搜索栏目可能没有 URL。无法证明其已送达时保留原段。
-        meta = self.db.execute("SELECT meta_json FROM digest_meta WHERE digest_id=?", (digest_id,)).fetchone()
-        has_meta = meta and any(json.loads(meta["meta_json"]).values())
+        chunk_links = set(URL_TOKEN_PATTERN.findall(chunk["content"]))
+        accounted_links = {key[1] for key in keys}
+        meta = self.digest_meta_dict(digest_id)
+        mapped_meta_all = set()
+        for c in self.get_chunks(digest_id):
+            for entry in json.loads(c["meta_keys"] or "[]"):
+                if isinstance(entry, list) and len(entry) == 2:
+                    mapped_meta_all.add((entry[0], str(entry[1])))
+        has_unmapped_meta = any(
+            (kind, str(k)) not in mapped_meta_all
+            for kind in ("shuiyuan", "sogou")
+            for k in (meta.get(kind) or [])
+        ) or bool(meta.get("deadlines"))
+
         covered = 0
         for source, url, version in keys:
             later = self.db.execute(
@@ -624,26 +671,83 @@ class State:
                 covered += 1
             elif "uncertain" in statuses:
                 return "uncertain"
-        if covered == len(keys) and not extra_links and not has_meta:
-            return "full"
-        return "partial" if covered else "none"
 
-    def init_chunks(self, digest_id: str, chunks: list[str], chunk_item_keys: list[list] | None = None):
+        covered_meta = 0
+        for entry in mkeys:
+            if not (isinstance(entry, list) and len(entry) == 2):
+                continue
+            kind, key_str = entry[0], str(entry[1])
+            later_meta = self.db.execute(
+                """SELECT m.digest_id, m.meta_json, c.meta_keys, COALESCE(c.status, o.status) AS status
+                   FROM digest_meta m JOIN outbox o USING(digest_id)
+                   LEFT JOIN outbox_chunks c USING(digest_id)
+                   WHERE o.rowid>(SELECT rowid FROM outbox WHERE digest_id=?)
+                     AND COALESCE(c.status, o.status) IN ('submitted','uncertain')""",
+                (digest_id,),
+            )
+            statuses = set()
+            sg_url = meta.get("sogou_refs", {}).get(key_str, {}).get("url") if kind == "sogou" else None
+            for row in later_meta:
+                if row["meta_keys"] is None:
+                    try:
+                        m = json.loads(row["meta_json"] or "{}")
+                    except ValueError:
+                        m = {}
+                    if key_str not in [str(x) for x in (m.get(kind) or [])]:
+                        continue
+                elif [kind, key_str] not in json.loads(row["meta_keys"] or "[]"):
+                    continue
+                statuses.add(row["status"])
+                if sg_url and row["status"] == "submitted":
+                    refs = self.digest_meta_dict(row["digest_id"]).get("sogou_refs", {})
+                    if refs.get(key_str, {}).get("url") == sg_url:
+                        accounted_links.add(sg_url)
+            if "submitted" in statuses:
+                covered_meta += 1
+                if kind == "shuiyuan":
+                    for u in chunk_links:
+                        if u.rstrip("/").endswith(f"/{key_str}"):
+                            accounted_links.add(u)
+            elif "uncertain" in statuses:
+                return "uncertain"
+
+        extra_links = chunk_links - accounted_links
+        total_units = len(keys) + len(mkeys)
+        covered_units = covered + covered_meta
+        if covered_units == total_units and not extra_links and not has_unmapped_meta:
+            return "full"
+        return "partial" if covered_units else "none"
+
+    def init_chunks(
+        self,
+        digest_id: str,
+        chunks: list[str],
+        chunk_item_keys: list[list] | None = None,
+        chunk_meta_keys: list[list] | None = None,
+    ):
         if chunk_item_keys is None:
             chunk_item_keys = _map_items_to_chunks(chunks, self.digest_items_list(digest_id))
+        if chunk_meta_keys is None:
+            chunk_meta_keys = _map_meta_to_chunks(chunks, self.digest_meta_dict(digest_id))
         with self.db:
             self.db.executemany(
-                """INSERT OR IGNORE INTO outbox_chunks(digest_id, chunk_index, content, status, detail, item_keys)
-                   VALUES (?, ?, ?, 'pending', '', ?)""",
+                """INSERT OR IGNORE INTO outbox_chunks(digest_id, chunk_index, content, status, detail, item_keys, meta_keys)
+                   VALUES (?, ?, ?, 'pending', '', ?, ?)""",
                 (
-                    (digest_id, idx, content, json.dumps(chunk_item_keys[idx], ensure_ascii=False))
+                    (
+                        digest_id,
+                        idx,
+                        content,
+                        json.dumps(chunk_item_keys[idx], ensure_ascii=False),
+                        json.dumps(chunk_meta_keys[idx], ensure_ascii=False),
+                    )
                     for idx, content in enumerate(chunks)
                 ),
             )
 
     def get_chunks(self, digest_id: str):
         return self.db.execute(
-            "SELECT chunk_index, content, status, detail, item_keys FROM outbox_chunks WHERE digest_id=? ORDER BY chunk_index ASC",
+            "SELECT chunk_index, content, status, detail, item_keys, meta_keys FROM outbox_chunks WHERE digest_id=? ORDER BY chunk_index ASC",
             (digest_id,),
         ).fetchall()
 
@@ -664,9 +768,47 @@ class State:
             self.db.execute("UPDATE slot_queue SET status='done' WHERE digest_id=?", (digest_id,))
 
     def is_seen(self, kind: str, item_key: str) -> bool:
-        return self.db.execute(
-            "SELECT 1 FROM seen_meta WHERE kind=? AND item_key=? LIMIT 1", (kind, item_key)
-        ).fetchone() is not None
+        """按分片级回执判断水源/搜狗是否已受理或待核对：submitted/uncertain 分片防重，pending 保留恢复机会。"""
+        key_str = str(item_key)
+        if self.db.execute(
+            "SELECT 1 FROM seen_meta WHERE kind=? AND item_key=? LIMIT 1", (kind, key_str)
+        ).fetchone() is not None:
+            return True
+        if kind not in ("shuiyuan", "sogou"):
+            return False
+        rows = self.db.execute(
+            """SELECT m.digest_id, m.meta_json, o.status AS outbox_status
+               FROM digest_meta m JOIN outbox o ON m.digest_id=o.digest_id
+               WHERE o.status IN ('submitted', 'pending', 'uncertain')
+               ORDER BY o.rowid DESC"""
+        ).fetchall()
+        for row in rows:
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except ValueError:
+                continue
+            keys_in_meta = meta.get(kind)
+            if not isinstance(keys_in_meta, list) or key_str not in [str(k) for k in keys_in_meta]:
+                continue
+            status = row["outbox_status"]
+            if status == "submitted":
+                return True
+            chunks = self.db.execute(
+                "SELECT status, meta_keys FROM outbox_chunks WHERE digest_id=?",
+                (row["digest_id"],),
+            ).fetchall()
+            if status == "uncertain" and not chunks:
+                return True
+            for c in chunks:
+                if c["status"] not in ("submitted", "uncertain"):
+                    continue
+                try:
+                    mkeys = json.loads(c["meta_keys"] or "[]")
+                except ValueError:
+                    mkeys = []
+                if [kind, key_str] in mkeys:
+                    return True
+        return False
 
     def mark_seen(self, kind: str, keys: list[str], now: datetime):
         if not keys:
