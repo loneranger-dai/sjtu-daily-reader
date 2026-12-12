@@ -176,15 +176,16 @@ class SlotRuntimeTests(unittest.TestCase):
         shutil.copyfile(ROOT / "scripts" / "register_tasks.ps1", scripts / "register_tasks.ps1")
         # Dummy python.exe marker (only Test-Path is checked by register_tasks.ps1)
         (venv_scripts / "python.exe").write_text("", encoding="utf-8")
-        # Dummy digest.py that echoes sys.argv as JSON for real Python round-trip verification
+        # Dummy digest.py that echoes sys.argv as ASCII-safe JSON for real Python round-trip verification
         (proj / "digest.py").write_text(
-            "import json, sys; print(json.dumps(sys.argv[1:], ensure_ascii=False))\n",
+            "import json, sys; print(json.dumps(sys.argv[1:], ensure_ascii=True))\n",
             encoding="utf-8",
         )
-        # Dummy start_we_mp_rss.ps1 matching real parameter names, echoing received params as JSON
+        # Dummy start_we_mp_rss.ps1 matching real parameter names, echoing received params as UTF-8 JSON
         (scripts / "start_we_mp_rss.ps1").write_text(
             'param([string]$AppDir="", [string]$PythonExe="", [string]$BindHost="", '
             '[string]$Port="", [string]$BaseUrl="", [string]$RedisEnabled="")\n'
+            '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n'
             '@{AppDir=$AppDir; BaseUrl=$BaseUrl} | ConvertTo-Json -Compress\n',
             encoding="utf-8",
         )
@@ -192,6 +193,7 @@ class SlotRuntimeTests(unittest.TestCase):
         # Run register_tasks.ps1 with mocked ScheduledTask cmdlets to capture exact task arguments
         capture_file = self.path / "captured.json"
         harness = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$global:captured = [System.Collections.ArrayList]::new(); "
             "function New-ScheduledTaskAction { param($Execute, $Argument, $WorkingDirectory) "
             "  [pscustomobject]@{Execute=$Execute; Argument=$Argument; WorkingDirectory=$WorkingDirectory} }; "
@@ -214,10 +216,9 @@ class SlotRuntimeTests(unittest.TestCase):
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", harness],
             env=env,
             capture_output=True,
-            text=True,
             timeout=20,
         )
-        self.assertEqual(reg.returncode, 0, reg.stderr)
+        self.assertEqual(reg.returncode, 0, reg.stderr.decode("utf-8", errors="replace"))
         tasks = {t["TaskName"]: t for t in _json.loads(capture_file.read_text(encoding="utf-8-sig"))}
         self.assertIn("SJTU-Daily-Radar-Noon", tasks)
         self.assertIn("SJTU-Daily-Radar-Evening", tasks)
@@ -226,9 +227,9 @@ class SlotRuntimeTests(unittest.TestCase):
         # Round-trip 1: real Python subprocess parsing Noon & Evening task Argument strings
         for name, expected_slot in [("SJTU-Daily-Radar-Noon", "noon"), ("SJTU-Daily-Radar-Evening", "evening")]:
             cmdline = f'"{sys.executable}" {tasks[name]["Argument"]}'
-            py_proc = subprocess.run(cmdline, capture_output=True, text=True, timeout=20)
-            self.assertEqual(py_proc.returncode, 0, py_proc.stderr)
-            argv = _json.loads(py_proc.stdout.strip())
+            py_proc = subprocess.run(cmdline, capture_output=True, timeout=20)
+            self.assertEqual(py_proc.returncode, 0, py_proc.stderr.decode("utf-8", errors="replace"))
+            argv = _json.loads(py_proc.stdout.decode("utf-8-sig").strip())
             self.assertEqual(
                 argv,
                 ["--once", "--slot", expected_slot, "--werss-app-dir", trailing_dir, "--werss-base-url", base_url],
@@ -236,8 +237,8 @@ class SlotRuntimeTests(unittest.TestCase):
 
         # Round-trip 2: real PowerShell subprocess parsing WeRSS task Argument string
         ps_cmdline = f'powershell.exe {tasks["SJTU-Daily-Radar-WeRSS"]["Argument"]}'
-        ps_proc = subprocess.run(ps_cmdline, capture_output=True, text=True, timeout=20)
-        self.assertEqual(ps_proc.returncode, 0, ps_proc.stderr)
-        parsed = _json.loads(ps_proc.stdout.strip())
+        ps_proc = subprocess.run(ps_cmdline, capture_output=True, timeout=20)
+        self.assertEqual(ps_proc.returncode, 0, ps_proc.stderr.decode("utf-8", errors="replace"))
+        parsed = _json.loads(ps_proc.stdout.decode("utf-8-sig").strip())
         self.assertEqual(parsed["AppDir"], trailing_dir)
         self.assertEqual(parsed["BaseUrl"], base_url)

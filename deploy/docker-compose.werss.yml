@@ -1,0 +1,49 @@
+services:
+  we-mp-rss:
+    # 生产部署建议先拉取验证镜像后，通过 WERSS_IMAGE 环境变量固定到 @sha256:<digest>
+    image: ${WERSS_IMAGE:-ghcr.io/rachelos/we-mp-rss@sha256:af771f21b3f7958a5dea16911fba050a6d7b92eac2fb2499c467c1b11f07ef34}
+    container_name: sjtu-radar-werss
+    restart: unless-stopped
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    # 仅向宿主机回环发布（要求宿主机 Docker Engine >= 28.0.0 且云防火墙不放行 8001）
+    ports:
+      - "127.0.0.1:8001:8001"
+    entrypoint: ["/bin/bash", "/app/werss-entrypoint.sh"]
+    environment:
+      TZ: Asia/Shanghai
+      HOST: "0.0.0.0"
+      PORT: "8001"
+      HEADLESS: "true"
+      BROWSER_TYPE: chromium
+      WERSS_REDIS_ENABLED: "False"
+      REDIS_SERVER_ENABLED: "False"
+      GATHER_MODEL: weread_mp
+      GATHER.MODEL: weread_mp
+      GATHER.CONTENT_AUTO_CHECK: "True"
+      GATHER.CONTENT_AUTO_INTERVAL: "10"
+      RSS_BASE_URL: http://127.0.0.1:8001
+      RSS_FULL_CONTEXT: "True"
+      RSS_LOCAL: "False"
+      RSS_CDATA: "False"
+    volumes:
+      - ../scripts/run_we_mp_rss_safe.py:/app/run_we_mp_rss_safe.py:ro
+      - ./werss-entrypoint.sh:/app/werss-entrypoint.sh:ro
+      - ./werss-config.yaml:/app/config.yaml:ro
+      - ./werss-data:/app/data
+    shm_size: "256m"
+    init: true
+    mem_limit: 1500m
+    memswap_limit: 2048m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - werss-net
+
+networks:
+  werss-net:
+    driver: bridge

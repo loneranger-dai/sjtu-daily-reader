@@ -1,0 +1,11 @@
+[Unit]
+Description=Run SJTU Daily Reader evening slot (20:30 Asia/Shanghai)
+
+[Timer]
+OnCalendar=*-*-* 20:30:00 Asia/Shanghai
+Unit=sjtu-radar@evening.service
+# 默认不跨天补发历史班次；若希望短暂停机重启后补跑当日晚班，可改为 true
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly cleanup for SJTU Daily Reader old logs and text outputs
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00 Asia/Shanghai
+Unit=sjtu-radar-cleanup.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

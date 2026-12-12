@@ -8,7 +8,7 @@
 - **午晚双班分流调度**：午班（12:30）仅拉取官网与公众号新增，聚焦选课、讲座与抢票；晚班（20:30）补充水源热帖与全网泛扫，输出全天汇总。
 - **按需多模态海报识图**：当通知纯文本低于阈值（实际按 `max(poster_text_threshold, 220)` 字判定）或疑似纯图海报时，自动提取正文/封面图片（校验文件头魔数、空 `Referer` 绕过防盗链、教务/考试类优先占用单批 ≤8 张且 ≤8 MB 配额），与文本打包进行单次多模态推理。
   海报下载及重定向只连接已校验的公网地址。系统 DNS 仅返回 Fake-IP 时，程序通过阿里公共 DNS 的 HTTPS 接口补解析，查询参数仅包含海报主机名和 DNS 记录类型。
-- **结构化 JSON 校验、DDL 倒计时与日历导出**：Python 校验 Gemini 输出并回填原文 URL。考试、选课和报名截止须经通知或附件文本验证，日报受理后写入 SQLite，未来 7 天内的事项可显示在倒计时。生产班次受理或无新增时刷新 `out/deadlines.ics`，明确时刻按北京时间换算为 UTC，日历提前一天提醒。日报过滤纯活动回顾与占位备注，保留待补抓正文的公众号文章供后续复评。
+- **结构化 JSON 校验、DDL 倒计时与日历导出**：Python 校验所选模型的输出并回填原文 URL。考试、选课和报名截止须经通知或附件文本验证，日报受理后写入 SQLite，未来 7 天内的事项可显示在倒计时。生产班次受理或无新增时刷新 `out/deadlines.ics`，明确时刻按北京时间换算为 UTC，日历提前一天提醒。日报过滤纯活动回顾与占位备注，保留待补抓正文的公众号文章供后续复评。
 - **安全分片与状态化投递恢复**：适配企业微信群机器人 2048 字节上限，实现 URL 不可拆分的 UTF-8 字节级分片（单段 ≤1900 字节；单条超过 1888 字节的极端 URL 会隔离省略以保障其余通知投递），配合 SQLite `outbox_chunks` 表持久化每段状态：普通 `pending` 段落可通过 `--retry-delivery` 从断点续传（若遇到混合段显式补发，可能带上已由后续班次受理的条目），`uncertain`（回执不明）暂停等待人工核对并通过 `--resolve-delivery` 解除。
 - **代理隔离与无人值守容错**：所有国内/本地源（`*.sjtu.edu.cn`、`127.0.0.1`、`qyapi.weixin.qq.com` 等）显式绕过系统代理直连，仅 Gemini API 使用代理并内置休眠唤醒端口探测重试；配合 Windows 任务计划程序 `StartWhenAvailable`、独立 SQLite 文件锁与 `slot_queue` 实现合盖补跑与无竞态班次交接。
 
@@ -30,7 +30,7 @@ flowchart TD
     end
 
     subgraph AI["筛选与渲染层 (report.py)"]
-        LLM["Gemini 多模态推理 (Structured JSON + thinking=medium)"]
+        LLM["Gemini / 百炼多模态推理 (JSON)"]
         RULE["确定性纯文本渲染 + URL 原样回填 + 高优教务兜底"]
     end
 
@@ -62,7 +62,7 @@ flowchart TD
 | 采集与解析 | `requests`、`beautifulsoup4`、`feedparser`、`pypdf`、`python-docx`、`cryptography` |
 | 公众号上游服务 | 本地自托管 [`we-mp-rss`](https://github.com/rachelos/we-mp-rss)（已验证版本 `v1.5.3` + Playwright Chromium） |
 | 持久化与并发 | SQLite（外键约束、独立文件锁、版本去重、分段投递状态表） |
-| AI 推理 | `google-genai`（Gemini 多模态 + Structured Outputs） |
+| AI 推理 | `google-genai`（Gemini）或 `requests`（百炼兼容接口）与 Pillow |
 | 推送通道 | 企业微信群机器人 Webhook（纯文本） |
 | 质量保障 | `unittest`（覆盖采集、容错、渲染、DDL 导出、投递恢复与安全启动） |
 
@@ -77,7 +77,7 @@ flowchart TD
 ├── LICENSE                    # MIT 开源许可证
 ├── campus_digest/
 │   ├── collect.py             # 多源抓取、翻页、附件文本提取、海报下载与校验
-│   ├── report.py              # Gemini 多模态筛选、JSON Schema 校验与纯文本渲染
+│   ├── report.py              # 双引擎多模态筛选、JSON Schema 校验与纯文本渲染
 │   ├── delivery.py            # 企微 Webhook 投递、UTF-8 字节分片与状态恢复
 │   ├── state.py               # SQLite 建表迁移、增量去重、outbox_chunks 与告警检测
 │   └── types.py               # 核心数据结构定义
@@ -104,6 +104,12 @@ Copy-Item .env.example .env
 
 > 筛选规则与读者画像定义在 `campus_digest/report.py` 中，默认配置为交大本科生示例，可按自己的学院和关注方向直接修改。
 
+在本地编辑 `.env`，配置项见 [.env.example](.env.example)。`sources.json` 的 `gemini_enabled` 是两个引擎共用的总开关。
+
+- 默认 `LLM_PROVIDER=gemini`，填写 `GEMINI_API_KEY`，沿用 `GEMINI_MODEL` 和 `GEMINI_THINKING_LEVEL`。未知提供商会告警并回落 Gemini。
+- 百炼使用 `LLM_PROVIDER=openai_compat` 和 `OPENAI_API_KEY`，默认直连 `https://dashscope.aliyuncs.com/compatible-mode/v1`。只将 `OPENAI_BASE_URL` 指向可信服务，它会收到密钥和模型输入。默认 `OPENAI_MODEL=qwen3.7-plus`、`OPENAI_ENABLE_THINKING=true`、`OPENAI_TIMEOUT_SEC=180`（单次读取超时上限，秒）。Pillow 将超长图片缩至 1600 像素以内，缺少 Pillow 时会跳过超过 7 MB 的图片。
+- 云端安装、预演与单写者迁移见 [腾讯云上海部署手册](deploy/CLOUD_DEPLOY.md)（当前处于实机验收阶段，暂勿直接照旧版 WeRSS 镜像切换正式生产）。
+
 ### 2. 分阶段验证（离线 -> 本地 -> 联网预览 -> 真实投递）
 
 无需填写任何 API Key 或 Webhook 即可完成前两步验证：
@@ -113,8 +119,8 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
 # 阶段 B：联网采集与本地预览（结果写入 out/*.txt，不推送企微）
-# - 若 .env 中 GEMINI_API_KEY 为空：仍会联网采集已启用的网站/Feed/晚班数据源，但不向 Gemini 提交内容，仅运行本地简版渲染
-# - 若已填 GEMINI_API_KEY：会向 Gemini 发送官网/公众号/搜狗候选文本及触发阈值的海报图片；
+# - 若所选引擎密钥为空：仍会联网采集已启用的网站/Feed/晚班数据源，但不向模型提交内容，仅运行本地简版渲染
+# - 若已配置所选引擎：会向其 发送官网/公众号/搜狗候选文本及触发阈值的海报图片；
 #   水源社区内容受 shuiyuan_allow_gemini=false 保护，默认仅留在本机直接拼接
 .\.venv\Scripts\python.exe .\digest.py --dry-run --slot noon
 

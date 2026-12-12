@@ -27,7 +27,7 @@ from campus_digest.collect import (
     request_budget,
 )
 from campus_digest.delivery import deliver, send_alert, valid_webhook
-from campus_digest.report import export_deadlines_ics, order_items, render
+from campus_digest.report import export_deadlines_ics, is_ai_configured, order_items, render
 from campus_digest.state import State, enqueue_slot, is_slot_done, run_lock
 
 
@@ -383,15 +383,13 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
             sogou_leads = [l for l in raw_sg if not state.is_seen("sogou", f"{l['account']}::{l['title']}")]
             logging.info("搜狗 24h 泛扫 · %s（未报新线索 %d 条）", sogou_status, len(sogou_leads))
 
-    gemini_ready = bool(
-        not args.report_only and config.get("gemini_enabled", True) and os.getenv("GEMINI_API_KEY", "").strip()
-    )
-    pending_groups = order_items(state, config, now, include_poster_retry=gemini_ready)
+    ai_ready = not args.report_only and is_ai_configured(config)
+    pending_groups = order_items(state, config, now, include_poster_retry=ai_ready)
     if (
         not pending_groups and not shuiyuan_topics and not sogou_leads
         and not args.dry_run and not args.report_only and not args.force
     ):
-        logging.info("%s 本班次无新增内容，直接跳过 Gemini 调用与推送", digest_id)
+        logging.info("%s 本班次无新增内容，直接跳过 AI 调用与推送", digest_id)
         if publish:
             _refresh_deadlines_ics(state, now)
         return 0

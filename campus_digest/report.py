@@ -1,3 +1,6 @@
+from base64 import b64encode
+from copy import deepcopy
+from io import BytesIO
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -10,6 +13,8 @@ from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+
+import requests
 
 from .collect import download_poster_images, is_poster_candidate, read_date
 from .types import deadline_clock, deadline_expired
@@ -890,6 +895,169 @@ def _render_structured_ai_digest(
     return "\n".join(lines).strip(), included_items, meta_seen
 
 
+def get_llm_provider() -> str:
+    provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower() or "gemini"
+    if provider not in {"gemini", "openai_compat"}:
+        logging.warning("未知 LLM_PROVIDER，回落 Gemini")
+        return "gemini"
+    return provider
+
+
+def is_ai_configured(config: dict) -> bool:
+    if not config.get("gemini_enabled", True):
+        return False
+    key = "OPENAI_API_KEY" if get_llm_provider() == "openai_compat" else "GEMINI_API_KEY"
+    return bool(os.getenv(key, "").strip())
+
+
+def normalize_strict_schema(schema: dict) -> dict:
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "object":
+            node["additionalProperties"] = False
+            node["required"] = list(node.get("properties", {}))
+        for key in ("properties", "$defs", "definitions"):
+            for child in node.get(key, {}).values():
+                visit(child)
+        visit(node.get("items"))
+        for key in ("anyOf", "oneOf", "allOf"):
+            for child in node.get(key, []):
+                visit(child)
+
+    result = deepcopy(schema)
+    visit(result)
+    return result
+
+
+def _prepare_openai_image(mime: str, raw: bytes) -> tuple[str, bytes] | None:
+    try:
+        from PIL import Image
+    except ImportError:
+        if len(raw) > 7_000_000:
+            logging.warning("未安装 Pillow，跳过超大海报")
+            return None
+        return mime, raw
+
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            if image.width * image.height > Image.MAX_IMAGE_PIXELS:
+                raise ValueError("海报像素过多")
+            if max(image.size) <= 1600 and len(raw) <= 7_000_000:
+                image.load()
+                return mime, raw
+            image.thumbnail((1600, 1600))
+            output = BytesIO()
+            image.convert("RGB").save(output, "JPEG", quality=85)
+            return "image/jpeg", output.getvalue()
+    except (Image.DecompressionBombError, OSError, ValueError, SyntaxError):
+        logging.warning("跳过损坏或像素过大的海报")
+        return None
+
+
+def _call_openai_compat_digest(model, api_key, thinking, prompt, contents, deadline):
+    base = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/") or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    url = base.removesuffix("/chat/completions") + "/chat/completions"
+    timeout = float(os.getenv("OPENAI_TIMEOUT_SEC", "").strip() or "180")
+    schema = normalize_strict_schema(GEMINI_DIGEST_SCHEMA)
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": prompt + "\n严格按指定结构输出 JSON，无内容用空数组或空字符串。"},
+            {"role": "user", "content": contents},
+        ],
+        "temperature": 0.2,
+        "enable_thinking": thinking,
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "sjtu_digest", "strict": True, "schema": schema,
+        }},
+    }
+    delays = iter((4, 12))
+    with requests.Session() as session:
+        session.trust_env = False
+        while True:
+            remaining = float("inf") if deadline is None else deadline - monotonic()
+            if remaining < 35:
+                raise TimeoutError("推理预算不足")
+            try:
+                response = session.post(
+                    url, json=body, headers={"Authorization": f"Bearer {api_key}"},
+                    timeout=(15, min(timeout, max(15.0, remaining - 20.0))), allow_redirects=False,
+                )
+            except (requests.ReadTimeout, requests.ConnectTimeout):
+                wait = next(delays, None)
+            else:
+                status = response.status_code
+                if status == 200:
+                    result = response.json()
+                    usage = result.get("usage") or {}
+                    logging.info("OpenAI 兼容推理 prompt_tokens=%d completion_tokens=%d",
+                                 int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+                    return json.loads(result["choices"][0]["message"]["content"])
+                if (status == 400 and body["response_format"]["type"] == "json_schema"
+                        and re.search(r"response_format|json_schema", response.text, re.I)):
+                    if deadline is not None and deadline - monotonic() < 120:
+                        raise TimeoutError("格式降级预算不足")
+                    logging.warning("兼容端点拒绝 JSON Schema，改用 json_object")
+                    body = {**body, "response_format": {"type": "json_object"},
+                            "messages": [{"role": "system", "content": prompt + "\n输出 JSON，结构为 "
+                                          + json.dumps(schema, ensure_ascii=False)}, body["messages"][1]]}
+                    continue
+                if status != 429 and not 500 <= status < 600:
+                    raise requests.HTTPError(f"HTTP {status}")
+                wait = next(delays, None)
+            if wait is None or (deadline is not None and deadline - monotonic() - wait < 120):
+                raise TimeoutError("兼容端点重试次数或预算不足")
+            logging.warning("兼容端点暂时不可用，%d 秒后重试", wait)
+            sleep(wait)
+
+
+def _call_google_digest(model, api_key, thinking_level, prompt, contents, deadline):
+    from google import genai
+    from google.genai import types
+
+    contents = [
+        part if isinstance(part, str) else types.Part.from_bytes(data=part[1], mime_type=part[0])
+        for part in contents
+    ]
+    gen_config = types.GenerateContentConfig(
+        system_instruction=prompt,
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        response_mime_type="application/json",
+        response_json_schema=GEMINI_DIGEST_SCHEMA,
+        temperature=0.2,
+    )
+    proxy_wait = 15.0 if deadline is None else max(0.0, min(15.0, deadline - monotonic() - 60.0))
+    if proxy_wait > 0:
+        _wait_local_proxy_ready(max_wait=proxy_wait)
+    response = None
+    retry_delays = (10, 20, 30)
+    for attempt_idx in range(len(retry_delays) + 1):
+        remaining = 110.0 if deadline is None else deadline - monotonic()
+        if remaining < 30.0:
+            raise TimeoutError("整轮运行预算不足，停止 Gemini 重试以保障投递")
+        req_timeout_ms = int(min(90.0, remaining - 20.0) * 1000)
+        try:
+            with genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=req_timeout_ms)) as client:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=gen_config,
+                )
+            break
+        except Exception as exc:
+            err_name = type(exc).__name__
+            if err_name in TRANSIENT_GEMINI_ERRORS and attempt_idx < len(retry_delays):
+                wait_sec = retry_delays[attempt_idx]
+                if deadline is not None and monotonic() + wait_sec + 30.0 >= deadline:
+                    raise
+                logging.warning("Gemini 连接异常（%s），%d 秒后重试第 %d 次", err_name, wait_sec, attempt_idx + 1)
+                sleep(wait_sec)
+                continue
+            raise
+    return json.loads(response.text or "{}")
+
+
 def build_gemini_digest(
     groups: list,
     config: dict,
@@ -903,26 +1071,34 @@ def build_gemini_digest(
     deadline: float | None = None,
 ) -> tuple[str | None, list | None, dict | None, list, list, str]:
     """返回 (text, included_items, meta_seen, ocr_done_items, ocr_pending_items, status)。"""
+    compat = get_llm_provider() == "openai_compat"
+    engine = "OpenAI 兼容引擎" if compat else "Gemini"
     if not config.get("gemini_enabled", True):
-        return None, None, None, [], [], "本地简版（Gemini 已关闭）"
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    model = (os.getenv("GEMINI_MODEL") or config.get("gemini_model") or "gemini-4-hydrogen").strip()
+        return None, None, None, [], [], f"本地简版（{engine} 已关闭）"
+    key = "OPENAI_API_KEY" if compat else "GEMINI_API_KEY"
+    api_key = os.getenv(key, "").strip()
     if not api_key:
-        return None, None, None, [], [], "本地简版（未配置 GEMINI_API_KEY）"
+        return None, None, None, [], [], f"本地简版（未配置 {key}）"
 
     sources = {src["id"]: src for src in config["websites"] + config["wechat"]}
     threshold = int(config.get("poster_text_threshold", 150))
     max_per_item = int(config.get("max_poster_images_per_item", 2))
     max_total_imgs = int(config.get("max_total_poster_images", 8))
-    shuiyuan_allowed_ai = bool(config.get("shuiyuan_allow_gemini", False))
+    shuiyuan_allowed_ai = config.get("shuiyuan_allow_gemini") is True
 
-    slot_cfg = config.get("slots", {}).get(slot, {})
-    thinking_level = (
-        os.getenv("GEMINI_THINKING_LEVEL")
-        or slot_cfg.get("thinking_level")
-        or config.get("gemini_thinking_level")
-        or "medium"
-    ).strip().lower()
+    if compat:
+        model = os.getenv("OPENAI_MODEL", "").strip() or "qwen3.7-plus"
+        flag = os.getenv("OPENAI_ENABLE_THINKING", "").strip().lower() or "true"
+        thinking_level = "true" if flag in {"true", "1", "yes", "on"} else "false"
+    else:
+        model = (os.getenv("GEMINI_MODEL") or config.get("gemini_model") or "gemini-4-hydrogen").strip()
+        slot_cfg = config.get("slots", {}).get(slot, {})
+        thinking_level = (
+            os.getenv("GEMINI_THINKING_LEVEL")
+            or slot_cfg.get("thinking_level")
+            or config.get("gemini_thinking_level")
+            or "medium"
+        ).strip().lower()
 
     payload_items = []
     group_map: dict[int, list] = {}
@@ -985,12 +1161,9 @@ def build_gemini_digest(
         })
 
     if not payload_items and not (shuiyuan_topics and shuiyuan_allowed_ai) and not sogou_leads:
-        return None, None, None, [], [], "本地简版（无可提交给 Gemini 的新增条目）"
+        return None, None, None, [], [], "本地简版（无可提交给 AI 的新增条目）"
 
     try:
-        from google import genai
-        from google.genai import types
-
         request_data = {
             "slot": slot,
             "items": payload_items,
@@ -1025,51 +1198,29 @@ def build_gemini_digest(
                 row.images, max_images=budget, max_batch_bytes=8_000_000 - total_img_bytes,
                 deadline=deadline - 120.0 if deadline is not None else None,
             )
+            total_img_bytes += sum(len(raw) for _, raw in downloaded)
+            if compat:
+                downloaded = [image for mime, raw in downloaded if (image := _prepare_openai_image(mime, raw))]
             if not downloaded:
                 continue
             sent_posters[poster_id] = row
             contents.append(f"条目 #{idx}《{row.title}》，poster_id={poster_id}。请识别以下原图并返回具体信息。")
-            for mime, img_bytes in downloaded:
-                contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
-                poster_count += 1
-                total_img_bytes += len(img_bytes)
+            contents.extend(downloaded)
+            poster_count += len(downloaded)
 
-        gen_config = types.GenerateContentConfig(
-            system_instruction=_build_system_prompt(slot, now),
-            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
-            response_mime_type="application/json",
-            response_json_schema=GEMINI_DIGEST_SCHEMA,
-            temperature=0.2,
-        )
-        proxy_wait = 15.0 if deadline is None else max(0.0, min(15.0, deadline - monotonic() - 60.0))
-        if proxy_wait > 0:
-            _wait_local_proxy_ready(max_wait=proxy_wait)
-        response = None
-        retry_delays = (10, 20, 30)
-        for attempt_idx in range(len(retry_delays) + 1):
-            remaining = 110.0 if deadline is None else deadline - monotonic()
-            if remaining < 30.0:
-                raise TimeoutError("整轮运行预算不足，停止 Gemini 重试以保障投递")
-            req_timeout_ms = int(min(90.0, remaining - 20.0) * 1000)
-            try:
-                with genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=req_timeout_ms)) as client:
-                    response = client.models.generate_content(
-                        model=model,
-                        contents=contents,
-                        config=gen_config,
-                    )
-                break
-            except Exception as exc:
-                err_name = type(exc).__name__
-                if err_name in TRANSIENT_GEMINI_ERRORS and attempt_idx < len(retry_delays):
-                    wait_sec = retry_delays[attempt_idx]
-                    if deadline is not None and monotonic() + wait_sec + 30.0 >= deadline:
-                        raise
-                    logging.warning("Gemini 连接异常（%s），%d 秒后重试第 %d 次", err_name, wait_sec, attempt_idx + 1)
-                    sleep(wait_sec)
-                    continue
-                raise
-        parsed = json.loads(response.text or "{}")
+        prompt = _build_system_prompt(slot, now)
+        if compat:
+            parts = []
+            for part in contents:
+                if isinstance(part, str):
+                    parts.append({"type": "text", "text": part})
+                else:
+                    mime, raw = part
+                    encoded = b64encode(raw).decode("ascii")
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+            parsed = _call_openai_compat_digest(model, api_key, thinking_level == "true", prompt, parts, deadline)
+        else:
+            parsed = _call_google_digest(model, api_key, thinking_level, prompt, contents, deadline)
         facts = {}
         for read in parsed.get("poster_reads") or []:
             if not isinstance(read, dict) or type(read.get("poster_id")) is not int:
@@ -1089,15 +1240,15 @@ def build_gemini_digest(
             parsed, group_map, sources, shuiyuan_topics, sogou_leads, shuiyuan_allowed_ai, poster_notes, now=now
         )
         if not rendered_text:
-            raise ValueError("Gemini 渲染结果为空")
+            raise ValueError("AI 渲染结果为空")
         ocr_done_items = [r for r in included_items if (r.source_id, r.url) in facts]
         ocr_pending_items = [r for r in included_items if (r.source_id, r.url) in poster_notes
                              and (r.source_id, r.url) not in facts]
         img_note = f" + 已提取 {len(ocr_done_items)} 条海报信息" if poster_count else ""
         return rendered_text, included_items, meta_seen, ocr_done_items, ocr_pending_items, f"{model}（thinking={thinking_level}{img_note}）"
     except Exception as error:
-        logging.warning("Gemini 生成日报失败（%s）", type(error).__name__)
-        return None, None, None, [], [], f"Gemini 暂不可用（{type(error).__name__}），已降级为本地简版"
+        logging.warning("%s 生成日报失败（%s）", engine, type(error).__name__)
+        return None, None, None, [], [], f"{engine} 暂不可用（{type(error).__name__}），已降级为本地简版"
 
 
 def _render_local_fallback(
@@ -1210,8 +1361,8 @@ def render(
     """返回 (title, text, included_items, meta_seen, poster_pending_to_mark, poster_ocr_done)。"""
     shuiyuan_topics = shuiyuan_topics or []
     sogou_leads = sogou_leads or []
-    gemini_ready = bool(use_model and config.get("gemini_enabled", True) and os.getenv("GEMINI_API_KEY", "").strip())
-    groups = order_items(state, config, now, include_poster_retry=gemini_ready)
+    ai_ready = use_model and is_ai_configured(config)
+    groups = order_items(state, config, now, include_poster_retry=ai_ready)
     sources = {src["id"]: src for src in config["websites"] + config["wechat"]}
     slot_cfg = config.get("slots", {}).get(slot, {})
     slot_label = slot_cfg.get("label", "午班" if slot == "noon" else "晚班")

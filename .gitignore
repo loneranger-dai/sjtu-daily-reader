@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 *.key
+.secret_key
 *.pem
 *.lic
 *.pfx
@@ -33,6 +34,11 @@ logs/
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+digest.incoming
+digest.new
 *.db
 *.db-journal
 *.db-wal
@@ -44,6 +50,8 @@ logs/
 # ===== 第三方自托管上游服务（含本地 Cookie 与数据库）=====
 we-mp-rss/
 werss-data/
+deploy/werss-data/
+deploy/werss-config.yaml
 
 # ===== 模型权重、大体积测试素材与临时文档 =====
 *.pt

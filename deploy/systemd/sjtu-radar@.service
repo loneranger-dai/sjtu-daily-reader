@@ -1,0 +1,21 @@
+[Unit]
+Description=SJTU Daily Reader (%i slot)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=radar
+Group=radar
+UMask=0077
+WorkingDirectory=/opt/sjtu-daily-reader
+# 清除残留代理变量（国内、海外直连均无需本机代理）
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+Environment=TZ=Asia/Shanghai
+ExecStart=/opt/sjtu-daily-reader/.venv/bin/python -B /opt/sjtu-daily-reader/digest.py --once --slot %i
+# 应用层共享单调预算为 900s，留足 200s 给收尾与退出
+TimeoutStartSec=1100
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal

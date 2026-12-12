@@ -23,7 +23,7 @@ class ReportRecoveryTests(unittest.TestCase):
         self.poster = Item("act", "https://example.org/a(1)?id=__raw__", "**讲座**",
                            "2026-12-06", NOW.isoformat(), images=["https://example.org/a.png"])
         self.state.record("act", NOW, "partial", "分页未尽", [self.poster])
-        self.enterContext(patch.dict(os.environ, GEMINI_API_KEY="offline"))
+        self.enterContext(patch.dict(os.environ, LLM_PROVIDER="gemini", GEMINI_API_KEY="offline"))
         client = self.enterContext(patch("google.genai.Client"))
         self.generate = client.return_value.__enter__.return_value.models.generate_content
         self.download = self.enterContext(patch("campus_digest.report.download_poster_images",
