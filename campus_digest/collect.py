@@ -26,7 +26,7 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 ATTACHMENT_SUFFIXES = {".pdf", ".docx", ".doc", ".xls", ".xlsx", ".zip", ".rar", ".ppt", ".pptx"}
-POSTER_KEYWORDS = re.compile(r"海报|长图|扫码|二维码|报名通道|一图读懂|预告|抢票|讲座|招募")
+POSTER_KEYWORDS = re.compile(r"海报|长图|扫码|二维码|报名|一图读懂|预告|抢票|讲座|招募")
 
 
 DIRECT_PROXIES = {"http": None, "https": None}
@@ -578,6 +578,8 @@ def collect_shuiyuan(now: datetime, max_topics: int = 12,
                     "id": tid,
                     "title": title,
                     "url": f"https://shuiyuan.sjtu.edu.cn/t/topic/{tid}",
+                    "category_id": topic.get("category_id"),
+                    "tags": topic.get("tags") or [],
                     "views": topic.get("views", 0),
                     "like_count": topic.get("like_count", 0),
                     "posts_count": topic.get("posts_count", 0),
@@ -615,7 +617,11 @@ def collect_sogou_discovery(keywords: list[str], known_accounts: set[str],
             url = f"https://weixin.sogou.com/weixin?type=2&tsn=1&ie=utf8&query={quote_plus(kw)}"
             try:
                 raw, final_url = fetch(url, headers=headers, same_host=False)
-                soup = BeautifulSoup(raw, "html.parser")
+                try:
+                    html_text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    html_text = raw.decode("gb18030", errors="replace")
+                soup = BeautifulSoup(html_text, "html.parser")
                 if "antispider" in final_url or "验证码" in soup.get_text():
                     return discovered, "blocked", f"搜狗触发验证码限流（已扫 {idx}/{len(keywords[:4])} 组，已跳过）"
                 for li in soup.select("ul.news-list > li")[:6]:

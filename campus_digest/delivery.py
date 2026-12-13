@@ -383,6 +383,68 @@ def deliver(state, digest_id: str, webhook_url: str, *, manual_retry: bool = Fal
     return final_status
 
 
+def deliver_ics_file(
+    webhook_url: str,
+    ics_bytes: bytes,
+    *,
+    filename: str = "sjtu-deadlines.ics",
+    deadline: float | None = None,
+) -> tuple[bool, str]:
+    """通过企业微信群机器人上传临时素材并推送 .ics 日历文件卡片（显式直连，失败仅返回原因不抛异常）。"""
+    if not valid_webhook(webhook_url):
+        return False, "Webhook 格式无效"
+    if not ics_bytes:
+        return False, "日历内容为空"
+    remaining = 15.0 if deadline is None else deadline - monotonic()
+    if remaining < 3.0:
+        return False, "剩余预算不足，延后推送日历文件"
+
+    key = webhook_url.strip().split("key=", 1)[1]
+    upload_url = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key={key}&type=file"
+    timeout = (min(5.0, remaining / 3.0), min(10.0, remaining * 2.0 / 3.0))
+
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        up_resp = session.post(
+            upload_url,
+            files={"media": (filename, ics_bytes, "text/calendar; charset=utf-8")},
+            proxies={"http": None, "https": None},
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if not (200 <= up_resp.status_code < 300):
+            return False, f"上传日历失败 HTTP {up_resp.status_code}"
+        up_data = up_resp.json()
+        if not isinstance(up_data, dict) or type(up_data.get("errcode")) is not int or up_data.get("errcode") != 0:
+            return False, f"上传日历回执异常 errcode={up_data.get('errcode') if isinstance(up_data, dict) else 'invalid'}"
+        media_id = str(up_data.get("media_id") or "").strip()
+        if not media_id:
+            return False, "上传日历缺少 media_id"
+
+        send_remaining = 15.0 if deadline is None else deadline - monotonic()
+        if send_remaining < 2.0:
+            return False, "上传后剩余预算不足，延后发送日历卡片"
+        send_timeout = (min(5.0, send_remaining / 3.0), min(10.0, send_remaining * 2.0 / 3.0))
+        send_resp = session.post(
+            webhook_url.strip(),
+            json={"msgtype": "file", "file": {"media_id": media_id}},
+            proxies={"http": None, "https": None},
+            timeout=send_timeout,
+            allow_redirects=False,
+        )
+        if not (200 <= send_resp.status_code < 300):
+            return False, f"发送日历卡片失败 HTTP {send_resp.status_code}"
+        send_data = send_resp.json()
+        if not isinstance(send_data, dict) or type(send_data.get("errcode")) is not int or send_data.get("errcode") != 0:
+            return False, f"发送日历卡片回执异常 errcode={send_data.get('errcode') if isinstance(send_data, dict) else 'invalid'}"
+        return True, "ok"
+    except (requests.RequestException, ValueError) as exc:
+        return False, f"推送日历文件异常（{type(exc).__name__}）"
+    finally:
+        session.close()
+
+
 def send_alert(state, alert_id: str, title: str, content: str, webhook_url: str, *, deadline: float | None = None) -> str:
     """发送去重后的运维告警（如 we-mp-rss Cookie 过期告警），同日仅推送一次。"""
     existing = state.delivery(alert_id)

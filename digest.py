@@ -26,8 +26,8 @@ from campus_digest.collect import (
     read_detail,
     request_budget,
 )
-from campus_digest.delivery import deliver, send_alert, valid_webhook
-from campus_digest.report import export_deadlines_ics, is_ai_configured, order_items, render
+from campus_digest.delivery import deliver, deliver_ics_file, send_alert, valid_webhook
+from campus_digest.report import deadlines_fingerprint, export_deadlines_ics, is_ai_configured, order_items, render
 from campus_digest.state import State, enqueue_slot, is_slot_done, run_lock
 
 
@@ -294,19 +294,97 @@ def parse_args():
     return args
 
 
-def _refresh_deadlines_ics(state: State, now: datetime) -> None:
-    """统一在日报受理/确认后原子刷新 out/deadlines.ics（含空列表清空旧文件）；失败仅告警不重发日报。"""
+def _refresh_deadlines_ics(
+    state: State,
+    now: datetime,
+    *,
+    webhook_url: str = "",
+    push_file: bool = False,
+    deadline: float | None = None,
+) -> None:
+    """统一在日报受理/确认后原子刷新 out/deadlines.ics（含空列表清空旧文件）；
+    当 DDL 发生实质变化且允许推送时，顺手通过企微群机器人发送 .ics 文件卡片；任何失败仅告警不重发日报。"""
     ics_path = ROOT / "out" / "deadlines.ics"
+    future_dls: list[dict] = []
     try:
         future_dls = state.future_deadlines(now)
         export_deadlines_ics(future_dls, ics_path, now=now)
         logging.info("已刷新日历导出 %s（共 %d 条未来 DDL）", ics_path, len(future_dls))
     except OSError as exc:
         logging.warning("导出日历文件失败（%s），下次运行可重试，不影响已推送日报", type(exc).__name__)
+        return
+
+    if not push_file or not future_dls or not valid_webhook(webhook_url):
+        return
+    if os.getenv("MIGRATION_FREEZE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
+    fp = deadlines_fingerprint(future_dls)
+    if not fp or fp == state.get_kv("last_ics_fingerprint"):
+        return
+    try:
+        ics_bytes = ics_path.read_bytes()
+    except OSError as exc:
+        logging.warning("读取日历文件失败（%s），跳过企微文件推送", type(exc).__name__)
+        return
+    ok, msg = deliver_ics_file(webhook_url, ics_bytes, deadline=deadline)
+    if ok:
+        state.set_kv("last_ics_fingerprint", fp, now)
+        logging.info("已推送更新后的日历文件卡片到企微（共 %d 条未来 DDL）", len(future_dls))
+    else:
+        logging.warning("推送日历文件卡片失败（%s），下次运行可重试，不影响已推送日报", msg)
+
+
+def _is_production_digest_id(digest_id: str) -> bool:
+    """仅正式班次日报允许附带推送日历文件，严格排除 test-*、alert-*、preview-*。"""
+    return bool(digest_id) and not digest_id.startswith(("test-", "alert-", "preview-"))
+
+
+def _handle_ai_health(
+    state: State,
+    ai_diag: dict,
+    now: datetime,
+    today: str,
+    webhook: str,
+    publish: bool,
+    deadline: float | None = None,
+    *,
+    digest_id: str = "",
+) -> None:
+    """按班次幂等跟踪 AI 连续失败次数；遇到明确鉴权/额度耗尽或连续 2 个不同班次降级时发每日去重企微告警。"""
+    if not publish or not ai_diag.get("attempted"):
+        return
+    streak = state.record_ai_result(digest_id, bool(ai_diag.get("ok")), now)
+    if ai_diag.get("ok"):
+        return
+    is_auth_quota = bool(ai_diag.get("auth_or_quota_error"))
+    if not (is_auth_quota or streak >= 2) or not valid_webhook(webhook):
+        return
+    reason = (
+        "鉴权失败或免费额度已用尽（请检查百炼/API 控制台 Key 与额度状态）"
+        if is_auth_quota
+        else f"已连续 {streak} 个班次调用失败并降级为本地简版"
+    )
+    engine = ai_diag.get("engine") or "LLM"
+    err = ai_diag.get("error") or "unknown"
+    logging.warning("AI 引擎运维告警：%s · %s · %s", engine, err, reason)
+    send_alert(
+        state,
+        f"alert-ai-{today}",
+        f"交大情报雷达 AI 告警（{today}）",
+        (
+            f"⚠️ 交大情报雷达 AI 引擎告警（{today}）\n\n"
+            f"引擎：{engine}\n"
+            f"异常：{err}\n"
+            f"说明：{reason}\n\n"
+            f"本轮已自动降级为本地简版推送，不影响基础校园通知送达。"
+        ),
+        webhook,
+        deadline=deadline,
+    )
 
 
 def attempt(state: State, digest_id: str, webhook_url: str, now: datetime, *, manual_retry: bool = False,
-            deadline: float | None = None) -> int:
+            deadline: float | None = None, push_ics: bool = False) -> int:
     if not valid_webhook(webhook_url):
         logging.error("请在 .env 中填写企业微信群机器人 WECOM_WEBHOOK（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...）")
         return 2
@@ -315,7 +393,12 @@ def attempt(state: State, digest_id: str, webhook_url: str, now: datetime, *, ma
     detail = delivery["detail"] if delivery else ""
     logging.info("%s · %s · %s", digest_id, DELIVERY_LABELS[result], detail)
     if result == "submitted":
-        _refresh_deadlines_ics(state, now)
+        _refresh_deadlines_ics(
+            state, now,
+            webhook_url=webhook_url,
+            push_file=bool(push_ics and _is_production_digest_id(digest_id)),
+            deadline=deadline,
+        )
         return 0
     return 2
 
@@ -328,14 +411,15 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     webhook = os.getenv("WECOM_WEBHOOK", "").strip()
 
     publish = args.once and config["publish_enabled"]
+    push_ics = bool(publish and config.get("push_ics_file", True) and _is_production_digest_id(digest_id))
     existing = state.delivery(digest_id) if publish else None
     if existing:
         if existing["status"] == "submitted":
             state.commit_digest_meta(digest_id, now)
-            _refresh_deadlines_ics(state, now)
+            _refresh_deadlines_ics(state, now, webhook_url=webhook, push_file=push_ics, deadline=slot_deadline)
             logging.info("%s 已受理，本班次跳过重复推送", digest_id)
             return 0
-        return attempt(state, digest_id, webhook, now, deadline=slot_deadline)
+        return attempt(state, digest_id, webhook, now, deadline=slot_deadline, push_ics=push_ics)
 
     configured_wx_ids: list[str] = []
     shuiyuan_topics: list[dict] = []
@@ -391,9 +475,13 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     ):
         logging.info("%s 本班次无新增内容，直接跳过 AI 调用与推送", digest_id)
         if publish:
-            _refresh_deadlines_ics(state, now)
+            _refresh_deadlines_ics(state, now, webhook_url=webhook, push_file=push_ics, deadline=slot_deadline)
         return 0
 
+    ocr_attempted: list = []
+    ocr_dismissed: list = []
+    published_items: list = []
+    ai_diag: dict = {}
     title, markdown, items, meta_seen, poster_pending, ocr_done = render(
         state, config, now,
         use_model=not args.report_only,
@@ -403,10 +491,19 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
         shuiyuan_status=shuiyuan_status,
         sogou_status=sogou_status,
         deadline=slot_deadline,
+        ocr_attempted_out=ocr_attempted,
+        ocr_dismissed_out=ocr_dismissed,
+        published_items_out=published_items,
+        ai_diag_out=ai_diag,
     )
-    if publish and not args.force and not (items or ocr_done or any(meta_seen.values())):
+    if publish and ocr_attempted:
+        state.record_poster_attempts(ocr_attempted, now)
+    if publish and ocr_dismissed:
+        state.dismiss_poster_pending(ocr_dismissed, now)
+    _handle_ai_health(state, ai_diag, now, today, webhook, publish, deadline=slot_deadline, digest_id=digest_id)
+    if publish and not args.force and not (items or ocr_done or any(v for k, v in meta_seen.items() if k != "sogou_refs")):
         logging.info("%s 没有可刊发的新内容，保留尚待补识的海报", digest_id)
-        _refresh_deadlines_ics(state, now)
+        _refresh_deadlines_ics(state, now, webhook_url=webhook, push_file=push_ics, deadline=slot_deadline)
         return 0
     path = ROOT / "out" / (f"{digest_id}.txt" if publish else f"{digest_id}.preview.txt")
     save_file(path, markdown)
@@ -414,11 +511,12 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
         digest_id if publish else f"preview-{digest_id}",
         title, markdown, items, queue=publish, meta_seen=meta_seen,
         poster_pending=poster_pending, ocr_done=ocr_done,
+        published_items=published_items if publish else None,
     )
     logging.info("本地报告 %s", path)
     if not publish:
         return 0
-    return attempt(state, digest_id, webhook, now, deadline=slot_deadline)
+    return attempt(state, digest_id, webhook, now, deadline=slot_deadline, push_ics=push_ics)
 
 
 def _migration_blocks(args) -> bool:
@@ -441,9 +539,18 @@ def run(args, config: dict, now: datetime, state: State, *, deadline: float | No
             print(row["digest_id"], DELIVERY_LABELS[row["status"]], row["detail"], f"尝试 {row['attempts']} 次")
         return 0
     if args.resolve_delivery:
-        state.resolve(digest_id, args.resolve_delivery)
+        state.resolve(digest_id, args.resolve_delivery, submitted_at=now)
         if args.resolve_delivery == "submitted":
-            _refresh_deadlines_ics(state, now)
+            _refresh_deadlines_ics(
+                state, now,
+                webhook_url=webhook,
+                push_file=bool(
+                    _is_production_digest_id(digest_id)
+                    and config.get("publish_enabled")
+                    and config.get("push_ics_file", True)
+                ),
+                deadline=deadline,
+            )
         logging.info("%s · 人工核对为%s", digest_id, DELIVERY_LABELS[args.resolve_delivery])
         return 0
     if _migration_blocks(args):
@@ -458,9 +565,16 @@ def run(args, config: dict, now: datetime, state: State, *, deadline: float | No
                 [],
                 queue=True,
             )
-        return attempt(state, probe, webhook, now, deadline=deadline)
+        return attempt(state, probe, webhook, now, deadline=deadline, push_ics=False)
     if args.retry_delivery:
-        return attempt(state, digest_id, webhook, now, manual_retry=True, deadline=deadline)
+        return attempt(
+            state, digest_id, webhook, now, manual_retry=True, deadline=deadline,
+            push_ics=bool(
+                _is_production_digest_id(digest_id)
+                and config.get("publish_enabled")
+                and config.get("push_ics_file", True)
+            ),
+        )
 
     if not (args.once and config["publish_enabled"]):
         return run_slot(args, config, now, state, slot, digest_id, deadline=deadline)
@@ -559,7 +673,7 @@ def main() -> int:
     digest_id = f"{now.date().isoformat()}-{slot}"
 
     def execute_locked() -> int:
-        with State(directory) as state:
+        with State(directory, poster_text_threshold=int(config.get("poster_text_threshold", 150))) as state:
             return run(args, config, now, state, deadline=deadline)
 
     try:

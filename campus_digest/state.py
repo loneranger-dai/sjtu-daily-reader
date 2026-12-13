@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from .types import Item, deadline_expired
+from .collect import is_poster_candidate
 from .delivery import URL_TOKEN_PATTERN, _map_items_to_chunks, _map_meta_to_chunks, _sogou_refs
 
 
@@ -58,7 +59,8 @@ def is_slot_done(directory: Path, digest_id: str) -> bool:
 
 
 class State:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, poster_text_threshold: int = 150):
+        self.poster_text_threshold = poster_text_threshold
         directory.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(directory / "digest.sqlite", timeout=5)
         self.db.row_factory = sqlite3.Row
@@ -143,12 +145,31 @@ class State:
                 url TEXT NOT NULL,
                 version TEXT NOT NULL,
                 marked_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_tried_at TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
                 PRIMARY KEY (source_id, url)
             );
             CREATE TABLE IF NOT EXISTS poster_receipts (
                 source_id TEXT NOT NULL, url TEXT NOT NULL, outbox_sequence INTEGER NOT NULL,
                 PRIMARY KEY (source_id, url)
             );
+            CREATE TABLE IF NOT EXISTS runtime_kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS reported_snapshots (
+                digest_id TEXT NOT NULL REFERENCES digests(id),
+                source_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                version TEXT NOT NULL,
+                title TEXT NOT NULL,
+                published_at TEXT NOT NULL DEFAULT '',
+                submitted_at TEXT,
+                PRIMARY KEY (digest_id, source_id, url)
+            );
+            CREATE INDEX IF NOT EXISTS reported_snapshots_sub ON reported_snapshots(submitted_at);
         """)
         self._migrate()
 
@@ -196,6 +217,13 @@ class State:
                     )
                 if user_ver < 3:
                     self.db.execute("PRAGMA user_version=3")
+            pp_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(poster_pending)")}
+            if "attempts" not in pp_cols:
+                self.db.execute("ALTER TABLE poster_pending ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            if "last_tried_at" not in pp_cols:
+                self.db.execute("ALTER TABLE poster_pending ADD COLUMN last_tried_at TEXT")
+            if "status" not in pp_cols:
+                self.db.execute("ALTER TABLE poster_pending ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'")
             meta_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(digest_meta)")}
             if "poster_json" not in meta_cols:
                 self.db.execute("ALTER TABLE digest_meta ADD COLUMN poster_json TEXT NOT NULL DEFAULT '{}'")
@@ -304,6 +332,11 @@ class State:
                     "INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?)",
                     (item.source_id, item.url, item.hash, json.dumps(asdict(item), ensure_ascii=False)),
                 )
+                if not is_poster_candidate(item, self.poster_text_threshold):
+                    self.db.execute(
+                        "DELETE FROM poster_pending WHERE source_id=? AND url=?",
+                        (item.source_id, item.url),
+                    )
             self.db.execute(
                 """INSERT INTO source_runs(source_id, attempted_at, status, detail, count, requested_since, auto_new_count)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
@@ -362,7 +395,8 @@ class State:
         return False
 
     def save_digest(self, digest_id: str, title: str, markdown: str, items: list[Item],
-                    queue: bool, meta_seen: dict | None = None, *, poster_pending=(), ocr_done=()):
+                    queue: bool, meta_seen: dict | None = None, *, poster_pending=(), ocr_done=(),
+                    published_items=None):
         with self.db:
             self.db.execute(
                 """INSERT INTO digests VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE
@@ -382,6 +416,17 @@ class State:
                     "INSERT OR REPLACE INTO digest_items VALUES (?, ?, ?, ?)",
                     ((digest_id, item.source_id, item.url, item.hash) for item in items),
                 )
+                if published_items is not None:
+                    self.db.execute("DELETE FROM reported_snapshots WHERE digest_id=?", (digest_id,))
+                    self.db.executemany(
+                        """INSERT OR REPLACE INTO reported_snapshots(
+                               digest_id, source_id, url, version, title, published_at, submitted_at
+                           ) VALUES (?, ?, ?, ?, ?, ?, NULL)""",
+                        (
+                            (digest_id, it.source_id, it.url, it.hash, it.title, it.published_at or "")
+                            for it in published_items
+                        ),
+                    )
 
     def digest_items_list(self, digest_id: str):
         return self.db.execute(
@@ -438,7 +483,14 @@ class State:
                     continue
                 if action == "pending":
                     self.db.execute(
-                        "INSERT OR REPLACE INTO poster_pending VALUES (?, ?, ?, ?)",
+                        """INSERT INTO poster_pending(source_id, url, version, marked_at, attempts, last_tried_at, status)
+                           VALUES (?, ?, ?, ?, 0, NULL, 'pending')
+                           ON CONFLICT(source_id, url) DO UPDATE SET
+                             version=excluded.version,
+                             marked_at=CASE WHEN poster_pending.version=excluded.version THEN poster_pending.marked_at ELSE excluded.marked_at END,
+                             attempts=CASE WHEN poster_pending.version=excluded.version THEN poster_pending.attempts ELSE 0 END,
+                             last_tried_at=CASE WHEN poster_pending.version=excluded.version THEN poster_pending.last_tried_at ELSE NULL END,
+                             status=CASE WHEN poster_pending.version=excluded.version THEN poster_pending.status ELSE 'pending' END""",
                         (source, url, version, now.isoformat()),
                     )
                 else:
@@ -453,9 +505,39 @@ class State:
             return
         with self.db:
             self.db.executemany(
-                """INSERT INTO poster_pending(source_id, url, version, marked_at) VALUES (?, ?, ?, ?)
-                   ON CONFLICT(source_id, url) DO UPDATE SET version=excluded.version, marked_at=excluded.marked_at""",
+                """INSERT INTO poster_pending(source_id, url, version, marked_at, attempts, last_tried_at, status)
+                   VALUES (?, ?, ?, ?, 0, NULL, 'pending')
+                   ON CONFLICT(source_id, url) DO UPDATE SET
+                     version=excluded.version,
+                     marked_at=CASE WHEN poster_pending.version=excluded.version THEN poster_pending.marked_at ELSE excluded.marked_at END,
+                     attempts=CASE WHEN poster_pending.version=excluded.version THEN poster_pending.attempts ELSE 0 END,
+                     last_tried_at=CASE WHEN poster_pending.version=excluded.version THEN poster_pending.last_tried_at ELSE NULL END,
+                     status=CASE WHEN poster_pending.version=excluded.version THEN poster_pending.status ELSE 'pending' END""",
                 ((it.source_id, it.url, it.hash, now.isoformat()) for it in items),
+            )
+
+    def record_poster_attempts(self, items: list[Item], now: datetime):
+        """对已向模型送图但仍未提取出有效事实的挂起海报累计重试次数，防止装饰封面图无限烧 Token。"""
+        if not items:
+            return
+        with self.db:
+            self.db.executemany(
+                """UPDATE poster_pending
+                   SET attempts = attempts + 1, last_tried_at = ?
+                   WHERE source_id=? AND url=? AND version=? AND status='pending'""",
+                ((now.isoformat(), it.source_id, it.url, it.hash) for it in items),
+            )
+
+    def dismiss_poster_pending(self, items: list[Item], now: datetime):
+        """对模型已成功识图但明确判定丢弃（未刊发）的挂起海报单独标记为 dismissed，既不消耗失败重试次数也不造成无限空循环。"""
+        if not items:
+            return
+        with self.db:
+            self.db.executemany(
+                """UPDATE poster_pending
+                   SET status = 'dismissed', last_tried_at = ?
+                   WHERE source_id=? AND url=? AND version=?""",
+                ((now.isoformat(), it.source_id, it.url, it.hash) for it in items),
             )
 
     def clear_poster_pending(self, items: list[Item]):
@@ -467,11 +549,35 @@ class State:
                 ((it.source_id, it.url, it.hash) for it in items),
             )
 
-    def is_poster_pending(self, item: Item) -> bool:
-        return self.db.execute(
-            "SELECT 1 FROM poster_pending WHERE source_id=? AND url=? AND version=? LIMIT 1",
+    def is_poster_pending(
+        self,
+        item: Item,
+        *,
+        now: datetime | None = None,
+        max_attempts: int = 3,
+        ttl_days: int = 5,
+    ) -> bool:
+        row = self.db.execute(
+            "SELECT marked_at, attempts, status FROM poster_pending WHERE source_id=? AND url=? AND version=? LIMIT 1",
             (item.source_id, item.url, item.hash),
-        ).fetchone() is not None
+        ).fetchone()
+        if not row or row["status"] != "pending":
+            return False
+        if (row["attempts"] or 0) >= max_attempts:
+            return False
+        if now is not None and row["marked_at"]:
+            try:
+                marked = datetime.fromisoformat(row["marked_at"])
+                ref_now = now
+                if marked.tzinfo is None and ref_now.tzinfo is not None:
+                    ref_now = ref_now.replace(tzinfo=None)
+                elif marked.tzinfo is not None and ref_now.tzinfo is None:
+                    marked = marked.replace(tzinfo=None)
+                if (ref_now - marked).total_seconds() > ttl_days * 86400:
+                    return False
+            except ValueError:
+                pass
+        return True
 
     def _upsert_deadlines_in_tx(self, entries: list[dict], now: datetime, *, sequence: int | None = None) -> int:
         if not entries:
@@ -589,14 +695,35 @@ class State:
             "SELECT * FROM outbox JOIN digests ON digest_id=id WHERE digest_id=?", (digest_id,)
         ).fetchone()
 
-    def update_delivery(self, digest_id: str, status: str, detail: str, increment: bool = False):
+    def _stamp_chunk_snapshots(self, digest_id: str, item_keys: str, when: datetime):
+        """仅在对应分片实际受理或人工确认的事务中记录首次回执。"""
+        self.db.executemany(
+            """UPDATE reported_snapshots SET submitted_at=?
+               WHERE digest_id=? AND source_id=? AND url=? AND version=? AND submitted_at IS NULL""",
+            ((when.isoformat(), digest_id, source, url, version)
+             for source, url, version in json.loads(item_keys)),
+        )
+
+    def _finish_submission(self, digest_id: str, when: datetime):
+        # 只有未分片的整单能用整单时间。已覆盖分片不能刷新历史标题。
+        self.db.execute(
+            """UPDATE reported_snapshots SET submitted_at=?
+               WHERE digest_id=? AND submitted_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM outbox_chunks WHERE digest_id=?)""",
+            (when.isoformat(), digest_id, digest_id),
+        )
+        self._apply_digest_meta(digest_id, when)
+
+    def update_delivery(
+        self, digest_id: str, status: str, detail: str, increment: bool = False, *, submitted_at: datetime | None = None
+    ):
         with self.db:
             self.db.execute("UPDATE outbox SET status=?, detail=?, attempts=attempts+? WHERE digest_id=?",
                             (status, detail, increment, digest_id))
             if status == "submitted":
-                self._apply_digest_meta(digest_id, datetime.now().astimezone())
+                self._finish_submission(digest_id, submitted_at or datetime.now().astimezone())
 
-    def resolve(self, digest_id: str, status: str):
+    def resolve(self, digest_id: str, status: str, *, submitted_at: datetime | None = None):
         """人工核对待确认状态：确认 submitted 时仅标记 uncertain 段为已受理，绝不误标未发出的 pending 段。"""
         with self.db:
             current = self.db.execute(
@@ -614,6 +741,11 @@ class State:
                     (digest_id,),
                 )
             elif status == "submitted":
+                ts = submitted_at or datetime.now().astimezone()
+                for chunk in self.db.execute(
+                    "SELECT item_keys FROM outbox_chunks WHERE digest_id=? AND status='uncertain'", (digest_id,)
+                ):
+                    self._stamp_chunk_snapshots(digest_id, chunk["item_keys"], ts)
                 self.db.execute(
                     "UPDATE outbox_chunks SET status='submitted', detail='人工核对已受理' WHERE digest_id=? AND status='uncertain'",
                     (digest_id,),
@@ -632,7 +764,7 @@ class State:
                         "UPDATE outbox SET status='submitted', detail='人工核对全部已受理', attempts=0 WHERE digest_id=?",
                         (digest_id,),
                     )
-                    self._apply_digest_meta(digest_id, datetime.now().astimezone())
+                    self._finish_submission(digest_id, ts)
 
     def later_chunk_coverage(self, digest_id: str, chunk) -> str:
         """后单已有确切版本/元数据回执才能取代旧单中完全重合的待发段。"""
@@ -751,12 +883,20 @@ class State:
             (digest_id,),
         ).fetchall()
 
-    def update_chunk(self, digest_id: str, chunk_index: int, status: str, detail: str):
+    def update_chunk(self, digest_id: str, chunk_index: int, status: str, detail: str,
+                     *, submitted_at: datetime | None = None):
         with self.db:
             self.db.execute(
                 "UPDATE outbox_chunks SET status=?, detail=? WHERE digest_id=? AND chunk_index=?",
                 (status, detail, digest_id, chunk_index),
             )
+            if status == "submitted":
+                chunk = self.db.execute(
+                    "SELECT item_keys FROM outbox_chunks WHERE digest_id=? AND chunk_index=?",
+                    (digest_id, chunk_index),
+                ).fetchone()
+                if chunk:
+                    self._stamp_chunk_snapshots(digest_id, chunk["item_keys"], submitted_at or datetime.now().astimezone())
 
     def pending_slots(self):
         return self.db.execute(
@@ -818,6 +958,101 @@ class State:
                 "INSERT OR IGNORE INTO seen_meta(kind, item_key, seen_at) VALUES (?, ?, ?)",
                 ((kind, str(k), now.isoformat()) for k in keys),
             )
+
+    def get_kv(self, key: str, default: str = "") -> str:
+        row = self.db.execute("SELECT value FROM runtime_kv WHERE key=?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_kv(self, key: str, value: str, now: datetime):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (key, str(value), now.isoformat()),
+            )
+
+    def record_ai_result(self, digest_id: str, ok: bool, now: datetime) -> int:
+        """连续降级期间每个班次只计一次，成功时原子清空本周期。"""
+        with self.db:
+            if ok:
+                self.db.execute("DELETE FROM runtime_kv WHERE key GLOB 'ai_failed:*' OR key='ai_last_failed_digest_id'")
+                streak = 0
+            else:
+                # 升级前仅记录了最近失败的班次，保留该班次及已有计数。
+                self.db.execute(
+                    """INSERT OR IGNORE INTO runtime_kv
+                       SELECT 'ai_failed:' || value, '1', updated_at FROM runtime_kv
+                       WHERE key='ai_last_failed_digest_id' AND value<>''"""
+                )
+                self.db.execute("DELETE FROM runtime_kv WHERE key='ai_last_failed_digest_id'")
+                added = self.db.execute(
+                    "INSERT OR IGNORE INTO runtime_kv VALUES (?, '1', ?)",
+                    ("ai_failed:" + digest_id, now.isoformat()),
+                ).rowcount
+                try:
+                    streak = int(self.get_kv("ai_fail_streak", "0")) + added
+                except ValueError:
+                    streak = 1
+            self.db.execute(
+                "INSERT OR REPLACE INTO runtime_kv VALUES ('ai_fail_streak', ?, ?)",
+                (str(streak), now.isoformat()),
+            )
+            return streak
+
+    def recent_reported_titles(
+        self,
+        now: datetime,
+        *,
+        allowed_sources: set[str] | None = None,
+        hours: int = 48,
+        limit: int = 25,
+    ) -> list[dict]:
+        """按真实受理时间戳与实际刊发快照返回近 N 小时已推送的官网/公众号标题（严格遵循来源白名单，不含水源与丢弃条目）。"""
+        if not allowed_sources or limit <= 0:
+            return []
+        rows = self.db.execute(
+            """SELECT s.source_id, s.url, s.title, s.published_at, s.submitted_at
+               FROM reported_snapshots s
+               JOIN outbox o ON s.digest_id = o.digest_id
+               WHERE o.status = 'submitted' AND s.submitted_at IS NOT NULL
+               ORDER BY julianday(s.submitted_at) DESC, s.rowid DESC"""
+        )
+        results: list[dict] = []
+        seen_keys: set[tuple[str, str]] = set()
+        max_age_sec = hours * 3600.0
+        for row in rows:
+            sid = str(row["source_id"] or "")
+            if not sid or sid == "shuiyuan":
+                continue
+            if sid not in allowed_sources:
+                continue
+            key_pair = (sid, str(row["url"] or ""))
+            if key_pair in seen_keys:
+                continue
+            try:
+                sub_dt = datetime.fromisoformat(row["submitted_at"])
+            except ValueError:
+                continue
+            ref_now = now
+            if sub_dt.tzinfo is None and ref_now.tzinfo is not None:
+                ref_now = ref_now.replace(tzinfo=None)
+            elif sub_dt.tzinfo is not None and ref_now.tzinfo is None:
+                sub_dt = sub_dt.replace(tzinfo=None)
+            age_sec = (ref_now - sub_dt).total_seconds()
+            if age_sec > max_age_sec or age_sec < -300.0:
+                continue
+            title = str(row["title"] or "").strip()
+            if not title:
+                continue
+            seen_keys.add(key_pair)
+            results.append({
+                "source_id": sid,
+                "title": title[:80],
+                "published_at": str(row["published_at"] or ""),
+            })
+            if len(results) >= limit:
+                break
+        return results
 
     def outstanding(self):
         return self.db.execute(
