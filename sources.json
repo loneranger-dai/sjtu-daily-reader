@@ -34,8 +34,9 @@
   "shuiyuan_url": "https://shuiyuan.sjtu.edu.cn/top?period=daily",
   "shuiyuan_max_topics": 12,
   "shuiyuan_allow_gemini": false,
-  "shuiyuan_ignore_regex": "杯子用多|发射不出来|约炮|色情|瑟瑟|嫖|黄片|征友|相亲|前任|情感树洞",
-  "shuiyuan_boost_regex": "选课|考试|期末|四六级|教务|食堂|校车|停电|停水|通知|实习|保研|竞赛|奖学金|图书馆|机动|人文|讲座|抢票|志愿|转专业|缓考|退课|AI|大模型",
+  "shuiyuan_ignore_regex": "杯子用多|发射不出来|约炮|色情|瑟瑟|嫖|黄片|征友|相亲|前任|情感树洞|约[*＊]|割包皮",
+  "shuiyuan_demote_regex": "发鹊桥|纯爱|表达拒绝|分手|脱单|恋爱脑",
+  "shuiyuan_boost_regex": "选课|考试|期末|四六级|教务|食堂|校车|停电|停水|通知|实习|保研|竞赛|奖学金|图书馆|机动|人文|讲座|抢票|志愿|转专业|缓考|退课|AI|大模型|邮箱|GitHub|开源|服务器|算力|选课网站|校园网",
   "sogou_enabled": false,
   "sogou_keywords": [
     "上海交大 讲座 报名",

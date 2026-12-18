@@ -7,6 +7,7 @@ import sqlite3
 
 from .types import Item, deadline_expired
 from .collect import is_poster_candidate
+from .report import publication_evidence
 from .delivery import URL_TOKEN_PATTERN, _map_items_to_chunks, _map_meta_to_chunks, _sogou_refs
 
 
@@ -900,7 +901,7 @@ class State:
 
     def pending_slots(self):
         return self.db.execute(
-            "SELECT digest_id, slot FROM slot_queue WHERE status='pending' ORDER BY enqueued_at ASC"
+            "SELECT digest_id, slot, enqueued_at FROM slot_queue WHERE status='pending' ORDER BY enqueued_at ASC"
         ).fetchall()
 
     def complete_slot(self, digest_id: str):
@@ -998,6 +999,39 @@ class State:
                 (str(streak), now.isoformat()),
             )
             return streak
+
+    def recent_published_keys(self, now: datetime, hours: int = 48, *, evidence=None) -> set[tuple[str, str]]:
+        """近窗内真实刊发的全部来源键。传入指纹时仅返回最近一次刊发后证据未变的键。"""
+        rows = self.db.execute(
+            """SELECT s.digest_id, s.source_id, s.url, s.title, s.published_at
+               FROM reported_snapshots s JOIN outbox o USING(digest_id)
+               WHERE o.status='submitted' AND s.source_id!='shuiyuan'
+                 AND julianday(s.submitted_at) BETWEEN julianday(?) AND julianday(?)
+               ORDER BY julianday(s.submitted_at) DESC, s.rowid DESC""",
+            ((now - timedelta(hours=hours)).isoformat(), now.isoformat()),
+        )
+        seen, result = set(), set()
+        snapshots = {}
+        for row in rows:
+            sid, url = row["source_id"], row["url"]
+            key = (sid, url)
+            if key in seen:
+                continue
+            seen.add(key)
+            if evidence is not None:
+                digest_id = row["digest_id"]
+                if digest_id not in snapshots:
+                    snapshots[digest_id] = self.digest_meta_dict(digest_id).get("publication_evidence", {})
+                previous = snapshots[digest_id].get(sid, {}).get(url)
+                current = evidence.get(sid, {}).get(url)
+                if previous is None and current and row["published_at"]:
+                    # 旧版只有标题和原发布日期。只认能从它们独立还原的日期，不推断旧正文或附件。
+                    old = Item(sid, url, row["title"], row["published_at"], "")
+                    previous = publication_evidence([old], now).get(sid, {}).get(url)
+                if previous != current:
+                    continue
+            result.add(key)
+        return result
 
     def recent_reported_titles(
         self,

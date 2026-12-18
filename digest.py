@@ -1,4 +1,5 @@
 import argparse
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta
 import json
@@ -27,7 +28,9 @@ from campus_digest.collect import (
     request_budget,
 )
 from campus_digest.delivery import deliver, deliver_ics_file, send_alert, valid_webhook
-from campus_digest.report import deadlines_fingerprint, export_deadlines_ics, is_ai_configured, order_items, render
+from campus_digest.report import (
+    deadlines_fingerprint, export_deadlines_ics, is_ai_configured, order_items, publication_evidence, render,
+)
 from campus_digest.state import State, enqueue_slot, is_slot_done, run_lock
 
 
@@ -174,17 +177,23 @@ def _collect_website(state, source, now, since, initial, deadline):
         detail += f"，正文或附件待补抓 {pending} 条"
     state.record(sid, now, status, detail, items, since, detail_results=results, next_page=next_page)
     logging.info("%s · %s", source["name"], detail)
+    return status
 
 
 def collect_websites(state: State, config: dict, now: datetime, deadline: float | None = None):
+    stats = Counter()
     initial = (now - timedelta(days=config["initial_lookback_days"])).date().isoformat()
     sources = config["websites"]
     for index, source in enumerate(sources):
         last = state.last_success(source["id"])
         since = (last - timedelta(hours=config["overlap_hours"])).date().isoformat() if last else initial
         end = _source_deadline(deadline, len(sources) - index)
+        if end is not None:
+            end = min(end, monotonic() + 45.0)
         with request_budget(end):
-            _collect_website(state, source, now, since, initial, end)
+            status = _collect_website(state, source, now, since, initial, end)
+        stats[status] += 1
+    return stats
 
 
 def _werss_sync_state_file() -> Path | None:
@@ -230,9 +239,9 @@ def _wait_for_werss_sync_if_running(deadline: float | None):
         sleep(5)
 
 
-def collect_wechat(state: State, config: dict, now: datetime, deadline: float | None = None) -> list[str]:
+def collect_wechat(state: State, config: dict, now: datetime, deadline: float | None = None) -> Counter:
     sources = config["wechat"]
-    configured_ids: list[str] = []
+    stats = Counter()
     manual_issue = ""
     try:
         imported = collect_manual(ROOT / "data" / "wechat-manual.json", {src["id"] for src in sources}, now)
@@ -242,8 +251,6 @@ def collect_wechat(state: State, config: dict, now: datetime, deadline: float | 
         logging.warning("%s", manual_issue)
 
     for index, source in enumerate(sources):
-        if os.getenv(source["feed_env"], "").strip():
-            configured_ids.append(source["id"])
         local = [item for item in imported if item.source_id == source["id"]]
         end = _source_deadline(deadline, len(sources) - index)
         try:
@@ -262,7 +269,14 @@ def collect_wechat(state: State, config: dict, now: datetime, deadline: float | 
         merged = {item.url: item for item in local + items}
         state.record(source["id"], now, status, detail, list(merged.values()), auto_urls=auto_urls)
         logging.info("%s · %s", source["name"], detail)
-    return configured_ids
+        stats[status] += 1
+    return stats
+
+
+def _is_collection_degraded(web: Counter, feeds: Counter, forum_status: str) -> bool:
+    total = sum(web.values())
+    offline = total > 0 and web["failed"] + web["deferred"] == total and forum_status != "ok"
+    return offline or any(stats["deferred"] * 2 > sum(stats.values()) for stats in (web, feeds))
 
 
 def save_file(path: Path, content: str):
@@ -421,7 +435,7 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
             return 0
         return attempt(state, digest_id, webhook, now, deadline=slot_deadline, push_ics=push_ics)
 
-    configured_wx_ids: list[str] = []
+    degraded = False
     shuiyuan_topics: list[dict] = []
     shuiyuan_status = ""
     sogou_leads: list[dict] = []
@@ -435,9 +449,10 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
         sogou_reserve = 30 if include_sg else 0
         forum_reserve = 75 if include_sy else 0
         feed_deadline = deadline - forum_reserve - sogou_reserve
-        collect_websites(state, config, now, deadline=feed_deadline - 40)
+        web = collect_websites(state, config, now, deadline=feed_deadline - 40)
         _wait_for_werss_sync_if_running(feed_deadline)
-        configured_wx_ids = collect_wechat(state, config, now, deadline=feed_deadline)
+        feeds = collect_wechat(state, config, now, deadline=feed_deadline)
+        configured_wx_ids = [s["id"] for s in config["wechat"] if os.getenv(s["feed_env"], "").strip()]
 
         alert_days = int(config.get("zero_wechat_alert_days", 2))
         health_issue = state.wechat_health_issue(configured_wx_ids, now, alert_days=alert_days)
@@ -453,9 +468,10 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
                     webhook, deadline=feed_deadline,
                 )
 
+        forum_status = "skipped"
         if include_sy and monotonic() < deadline - sogou_reserve:
             max_topics = int(config.get("shuiyuan_max_topics", 12))
-            raw_sy, _, shuiyuan_status = collect_shuiyuan(now, max_topics=max_topics, deadline=deadline - sogou_reserve)
+            raw_sy, forum_status, shuiyuan_status = collect_shuiyuan(now, max_topics=max_topics, deadline=deadline - sogou_reserve)
             shuiyuan_topics = [t for t in raw_sy if not state.is_seen("shuiyuan", str(t["id"]))]
             logging.info("水源今日爆贴 · %s（未报新帖 %d 条）", shuiyuan_status, len(shuiyuan_topics))
 
@@ -467,16 +483,33 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
             sogou_leads = [l for l in raw_sg if not state.is_seen("sogou", f"{l['account']}::{l['title']}")]
             logging.info("搜狗 24h 泛扫 · %s（未报新线索 %d 条）", sogou_status, len(sogou_leads))
 
+        degraded = _is_collection_degraded(Counter(web), Counter(feeds), forum_status)
+        if degraded:
+            logging.warning("%s 采集降级，官网 %s，公众号 %s，水源 %s", digest_id, web, feeds, forum_status)
+
+    def finish_empty():
+        if degraded:
+            logging.error("%s 采集严重异常且无可刊发内容，保留待办", digest_id)
+            if publish and valid_webhook(webhook) and slot_deadline - monotonic() >= 2:
+                try:
+                    send_alert(state, f"alert-collect-{today}", "交大情报雷达采集异常",
+                               f"{digest_id} 外部来源不可用或采集超时，暂无可刊发内容，班次已保留待补跑。",
+                               webhook, deadline=slot_deadline)
+                except Exception as error:
+                    logging.warning("采集异常告警未送达（%s）", type(error).__name__)
+            return 2
+        logging.info("%s 本班次无可刊发的新内容，跳过推送", digest_id)
+        if publish:
+            _refresh_deadlines_ics(state, now, webhook_url=webhook, push_file=push_ics, deadline=slot_deadline)
+        return 0
+
     ai_ready = not args.report_only and is_ai_configured(config)
     pending_groups = order_items(state, config, now, include_poster_retry=ai_ready)
     if (
         not pending_groups and not shuiyuan_topics and not sogou_leads
         and not args.dry_run and not args.report_only and not args.force
     ):
-        logging.info("%s 本班次无新增内容，直接跳过 AI 调用与推送", digest_id)
-        if publish:
-            _refresh_deadlines_ics(state, now, webhook_url=webhook, push_file=push_ics, deadline=slot_deadline)
-        return 0
+        return finish_empty()
 
     ocr_attempted: list = []
     ocr_dismissed: list = []
@@ -501,12 +534,12 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
     if publish and ocr_dismissed:
         state.dismiss_poster_pending(ocr_dismissed, now)
     _handle_ai_health(state, ai_diag, now, today, webhook, publish, deadline=slot_deadline, digest_id=digest_id)
-    if publish and not args.force and not (items or ocr_done or any(v for k, v in meta_seen.items() if k != "sogou_refs")):
-        logging.info("%s 没有可刊发的新内容，保留尚待补识的海报", digest_id)
-        _refresh_deadlines_ics(state, now, webhook_url=webhook, push_file=push_ics, deadline=slot_deadline)
-        return 0
+    if publish and not args.force and not (published_items or ocr_done or meta_seen.get("shuiyuan") or meta_seen.get("sogou")):
+        return finish_empty()
     path = ROOT / "out" / (f"{digest_id}.txt" if publish else f"{digest_id}.preview.txt")
     save_file(path, markdown)
+    if publish and published_items:
+        meta_seen["publication_evidence"] = publication_evidence(published_items, now)
     state.save_digest(
         digest_id if publish else f"preview-{digest_id}",
         title, markdown, items, queue=publish, meta_seen=meta_seen,
@@ -588,7 +621,16 @@ def run(args, config: dict, now: datetime, state: State, *, deadline: float | No
             break
         for row in queued:
             q_id, q_slot = row["digest_id"], row["slot"]
-            minimum = 20.0 if state.delivery(q_id) else MIN_NEW_SLOT_SECONDS
+            delivery = state.delivery(q_id)
+            if not delivery or delivery["status"] == "submitted":
+                age = now - datetime.fromisoformat(row["enqueued_at"])
+                if age > timedelta(hours=36):
+                    if delivery:
+                        state.commit_digest_meta(q_id, now)
+                    logging.warning("归档超过 36 小时且无未决投递的班次 %s", q_id)
+                    state.complete_slot(q_id)
+                    continue
+            minimum = 20.0 if delivery else MIN_NEW_SLOT_SECONDS
             if deadline - monotonic() < minimum:
                 logging.warning("本次进程时间预算不足，剩余班次继续保留待办")
                 return 2

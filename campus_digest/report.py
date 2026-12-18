@@ -20,21 +20,25 @@ from .collect import download_poster_images, is_poster_candidate, read_date
 from .types import deadline_clock, deadline_expired
 
 
+# 同一判据用于保护、摘要和日历。统计时点不能单独充当行动期限。
+UNTIL = (
+    r"截至(?!\s*(?:目前|20\d{2}\s*[—\-～至]\s*20\d{2}|本(?:学期|学年|年度)|去年|上月|昨日|年底)"
+    r"|[^。；;\n]{0,22}(?:累计|共计|共有|共已|共举办|已(?:有|达|举办|完成)))"
+    r"(?!(?<!(?:报名|申请|提交|选课)截至)\s*今日(?!\s*\d))"
+)
 STRICT_DEADLINE_RE = re.compile(
-    r"[^。\n；;]{0,20}(?:报名截止|申请截止|提交截止|选课截止|截止|截至|前提交|前完成|前报名)[^。\n；;]{0,60}"
+    rf"[^。\n；;]{{0,20}}(?:报名截止|申请截止|提交截止|选课截止|截止|{UNTIL}|前提交|前完成|前报名)[^。\n；;]{{0,60}}"
 )
 GENERAL_TIME_RE = re.compile(
     r"(?:报名时间|申请时间|试选时间|选课时间|开放时间|讲座时间|活动时间|时间[：:])[^。\n；;]{0,75}"
 )
 TIME_VALUE_RE = re.compile(r"\d{1,2}(?:月|日|号|[:：]|时)|20\d{2}[-./年]|周[一二三四五六日天]|今[天日]|明[天日]|月底")
-PROTECTED_KEYWORDS_RE = re.compile(
-    r"选课|退课|缓考|补考|考试|成绩|学籍|辅修|转专业|截止|截至|报名|申请|奖学金|助学金"
-)
+STUDENT_STATUS = r"学籍(?:变动|异动|注册|清理)|保留学籍|复学|休学|退学"
 HARD_ACADEMIC_KEYWORDS_RE = re.compile(
-    r"选课|退课|缓考|补考|期末考试|四六级|学籍|辅修|转专业"
+    rf"选课|退课|缓考|补考|期末考试|四六级|{STUDENT_STATUS}|辅修|转专业"
 )
 TITLE_ACTION_PROTECT_RE = re.compile(
-    r"奖学金|助学金|截止|截至|考试|选课|退课|缓考|补考|学籍|辅修|转专业"
+    rf"奖学金|助学金|截止|{UNTIL}|考试|选课|退课|缓考|补考|{STUDENT_STATUS}|辅修|转专业"
 )
 
 GEMINI_DIGEST_SCHEMA = {
@@ -238,6 +242,18 @@ def sanitize_plain_text(text: str) -> str:
     return re.sub(r"\x00(\d+)\x00", lambda m: urls[int(m[1])], text.strip())
 
 
+def _truncate_sentence(text: str, limit: int = 90) -> str:
+    text = compact(text or "")
+    if len(text) <= limit and not text.endswith(("...", "…")):
+        return text
+    head = text[:limit]
+    for stops in ("。！？；!?;", "，,"):
+        end = max(head.rfind(ch) for ch in stops)
+        if end >= 0:
+            return head[:end + 1] if head[end] not in "，," else head[:end] + "…"
+    return head[:limit - 1].rstrip(".… ") + "…"
+
+
 def _extract_group_deadline_hint(rows: list) -> str:
     """收集同组正文、摘要和全部附件文本中的时间候选，严格优先明确截止，再附活动时间。"""
     deadlines: list[str] = []
@@ -246,15 +262,25 @@ def _extract_group_deadline_hint(rows: list) -> str:
     def scan(text: str, prefix: str = ""):
         if not text:
             return
-        # Detail pages put each HTML text node on a line, including components of one date.
-        text = re.sub(r"(?<=[：:\d年月日）第\-])\s*\n\s*(?=[\d年月日（周])", "", text)
+        text = _join_date_nodes(text)
+
+        def complete_hint(match):
+            # 正则的上下文窗口也可能截在句中，明确标记省略，优先保留含时间的分句。
+            raw = match.group(0)
+            if match.end() < len(text) and text[match.end()] not in "。\n；;":
+                raw += "…"
+            snippet = _truncate_sentence(raw, 85)
+            if TIME_VALUE_RE.search(raw) and not TIME_VALUE_RE.search(snippet):
+                return raw[:84].rstrip("…") + "…"
+            return snippet
+
         for m in STRICT_DEADLINE_RE.finditer(text):
-            snippet = compact(m.group(0))[:85]
+            snippet = complete_hint(m)
             val = f"{prefix}{snippet}" if prefix else snippet
             if val not in deadlines:
                 deadlines.append(val)
         for m in GENERAL_TIME_RE.finditer(text):
-            snippet = compact(m.group(0))[:85]
+            snippet = complete_hint(m)
             if not TIME_VALUE_RE.search(snippet):
                 continue
             val = f"{prefix}{snippet}" if prefix else snippet
@@ -279,17 +305,21 @@ def _extract_group_deadline_hint(rows: list) -> str:
     return ""
 
 
-NEWS_RECAP_RE = re.compile(
-    r"顺利举行|圆满落幕|圆满闭幕|成功举办|顺利召开|圆满结束|调研交流|来我馆"
-    r"|团日风采|赛后总结|喜报|纪实|光荣榜|名单揭晓|一等奖"
-    r"|祝贺[！!]|荣获|三好学生标兵|人物专访|风采展示|获奖名单"
+EXPLICIT_RECAP_RE = re.compile(
+    r"活动回顾|回顾[｜|]|学子说|成长实录|人物专访|榜样说|团日风采|赛后总结|喜报|光荣榜|顺利举行|圆满落幕"
 )
+NEWS_RECAP_RE = re.compile(
+    EXPLICIT_RECAP_RE.pattern + r"|圆满闭幕|成功举办|顺利召开|圆满结束|调研交流|来我馆"
+    r"|纪实|名单揭晓|一等奖|祝贺[！!]|荣获|三好学生标兵|风采展示"
+)
+GRADUATE_ONLY_RE = re.compile(r"研究生优秀奖学金|研究生招生考试|硕士研究生招生|博士生招生")
+PUBLIC_ACTION_RE = re.compile(r"公示(?:期|时间)|异议|申诉|复核|反馈|反映")
 ACTION_TITLE_RE = re.compile(
     r"报名|申请|申报|截止|选课|退课|考试|缓考|补考|招募|征集|预约|评教|预告|邀请函"
     r"|异议|受理|复核|申诉|提交|核对|确认|反馈|补办|领取"
 )
 CORE_BODY_ACTION_RE = re.compile(
-    r"异议|受理|复核|申诉|提交材料|截止|截至|报名|申请|核对|确认|选课|补考|缓考"
+    rf"异议|受理|复核|申诉|提交材料|截止|{UNTIL}|报名|申请|核对|确认|选课|补考|缓考"
 )
 STRONG_EXAM_POSTER_RE = re.compile(r"期末|考试|选课|评教|四六级|缓考|补考")
 POSTER_PRIORITY_RE = re.compile(r"期末|考试|选课|评教|四六级|缓考|补考|截止|报名")
@@ -308,10 +338,12 @@ BENIGN_FILE_EXTS = {
     "zip", "rar", "7z", "png", "jpg", "jpeg", "webp", "ics", "txt", "csv", "mp4",
 }
 DDL_ACTION_RE = re.compile(
-    r"(?P<registration>(?:报名|申请|提交|预约|登记)(?:的)?(?:截止(?:日期|时间)?|截至)|(?:报名|申请|预约)(?:时间|日期))"
+    rf"(?P<registration>(?:报名|申请|提交|预约|登记)(?:的)?(?:截止(?:日期|时间)?|{UNTIL})|(?:报名|申请|预约)(?:时间|日期))"
     r"|(?P<course>(?:选课|试选|退课|评教)(?:开启|开始|截止|结束|时间|日期))"
     r"|(?P<exam>(?:考试|补考|缓考|笔试|面试)(?:时间|日期|安排|开始))"
-    r"|(?P<deadline>截止(?:日期|时间)?|截至)"
+    r"|(?P<publicity>公示(?:期|时间)?(?:截止(?:日期|时间)?)?)"
+    rf"|(?P<feedback>(?:提出异议|异议|反映|反馈|申诉|复核)(?:受理)?(?:截止(?:日期|时间)?|{UNTIL}|时间|期限))"
+    rf"|(?P<deadline>截止(?:日期|时间)?|{UNTIL})"
 )
 DDL_DATE_RE = re.compile(
     r"(?<!\d)(?:(?P<year>\d{4})\s*[-./年]\s*)?"
@@ -320,8 +352,10 @@ DDL_DATE_RE = re.compile(
 )
 DDL_TIME_RE = re.compile(r"\s*(?:[（(](?:第[^）)]+|(?:星期|周)[一二三四五六日天])[）)]\s*)?(\d{1,2})(?:[:：](\d{2})|[时点](?:(\d{1,2})分?)?)(?!\d)")
 DDL_LEAD_RE = re.compile(r"(?:\s|[:：（）()]|时间|日期|为|是|定于|调整为|延(?:长)?[至到]|暂定|北京时间|自|从|至|到|不晚于|不迟于)*")
-DDL_RANGE_RE = re.compile(r"\s*(?:至|到|[-~～—–]+)\s*")
-DDL_BEFORE_ACTION_RE = re.compile(r"\s*前(?:完成)?(?P<action>报名|申请|提交|预约|登记|选课|退课|评教)")
+DDL_RANGE_RE = re.compile(r"\s*(?:起\s*)?(?:至|到|[-~～—–]+)\s*")
+DDL_BEFORE_ACTION_RE = re.compile(
+    r"\s*前(?:完成)?(?:向[^，。；;\n]{1,10}?)?(?P<action>报名|申请|提交|预约|登记|选课|退课|评教|反映|反馈|提出异议|申诉|复核|核对|确认)"
+)
 
 DISCOURSE_EMOJI_MAP = {
     "sob": "😭", "joy": "😂", "rofl": "🤣", "cry": "😢", "smile": "😊",
@@ -381,11 +415,16 @@ def _has_core_action(item) -> bool:
     texts = [item.body_text, item.excerpt]
     for att in item.attachments or ():
         texts.extend((att.get("name"), att.get("text")))
-    return any(t and (STRICT_DEADLINE_RE.search(t) or CORE_BODY_ACTION_RE.search(t)) for t in texts)
+    return any(t and (STRICT_DEADLINE_RE.search(t) or CORE_BODY_ACTION_RE.search(t)
+                      or ("公示" in item.title and PUBLIC_ACTION_RE.search(t))) for t in texts)
 
 
 def _is_pure_recap(title: str, item=None, source: dict | None = None) -> bool:
     if not NEWS_RECAP_RE.search(title or "") or ACTION_TITLE_RE.search(title or ""):
+        return False
+    if EXPLICIT_RECAP_RE.search(title):
+        return True
+    if item is not None and "公示" in title and _has_core_action(item):
         return False
     if item is not None and (source or {}).get("category") in ("教务和馆务", "人文学院专属"):
         return not _has_core_action(item)
@@ -432,16 +471,21 @@ def _sanitize_model_text(text: str) -> str:
     raw = re.sub(r"<" + link_start + r"[^>\s]*>", "", raw, flags=re.IGNORECASE)
     cleaned = sanitize_plain_text(raw)
     cleaned = _strip_embedded_urls(cleaned)
-    return cleaned
+    cleaned = re.sub(
+        r"(?:^|(?<=[，,。；;]))\s*(?:赛事发布网站|官方网站|官方网址|中文论坛|网站|论坛|网址|链接)"
+        r"\s*(?:为|是)?\s*[：:]?\s*(?=[，,。；;]|$)", "", cleaned,
+    )
+    return re.sub(r"[，,；;]+(?=[，,；;。])", "", cleaned).strip(" ，,；;").lstrip("。")
 
 
-def _ocr_fact_covered_by_summary(fact: str, summary: str) -> bool:
-    """仅当海报识图提取的具体文字已原样出现在摘要中时才去重隐藏，绝不凭摘要字数盲目省略。"""
-    norm_fact = compact(fact or "")
-    norm_summary = compact(summary or "")
-    if not norm_fact or not norm_summary:
-        return False
-    return norm_fact in norm_summary
+def _filter_uncovered_ocr_fact(fact: str, summary: str) -> str:
+    def norm(text):
+        return re.sub(r"[\s，,。；;：:！？!?、（）()]+", "", text)
+
+    covered = norm(summary)
+    parts = re.split(r"[。；;\n]+", fact)
+    missing = [part.strip() for part in parts if norm(part) and norm(part) not in covered]
+    return "；".join(missing)
 
 
 def _source_date(match: re.Match, published: date | None, reference: date) -> date | None:
@@ -462,7 +506,12 @@ def _source_date(match: re.Match, published: date | None, reference: date) -> da
     return min(candidates, key=lambda candidate: abs(candidate - reference), default=None)
 
 
-def _source_deadlines(item, now: datetime | None) -> list[tuple[str, date, str]]:
+def _join_date_nodes(text: str) -> str:
+    # HTML 日期各部分可能是独立文本节点，保留非日期段落的边界。
+    return re.sub(r"(?<=[：:\d年月日）第\-自至到起])\s*\n\s*(?=[\d年月日（周起至到])", "", text)
+
+
+def _source_deadlines(item, now: datetime | None, *, include_excerpt=True) -> list[tuple[str, date, str]]:
     """Extract dates with their action and adjacent time from source text alone."""
     try:
         published = date.fromisoformat(item.published_at or "")
@@ -471,7 +520,9 @@ def _source_deadlines(item, now: datetime | None) -> list[tuple[str, date, str]]
     reference = published or (now.date() if now else None)
     if reference is None:
         return []
-    texts = [item.title, item.body_text, item.excerpt]
+    texts = [item.title, item.body_text]
+    if include_excerpt:
+        texts.append(item.excerpt)
     texts.extend(att.get("text", "") for att in item.attachments)
     results = []
 
@@ -486,13 +537,22 @@ def _source_deadlines(item, now: datetime | None) -> list[tuple[str, date, str]]
             results.append(result)
 
     for text in texts:
-        text = re.sub(r"([:：])[ \t]*\r?\n[ \t]*", r"\1", _strip_source_links(text))
+        text = _join_date_nodes(_strip_source_links(text))
         for clause in re.split(r"[。；;！？\n]+", text):
             for match in DDL_DATE_RE.finditer(clause):
                 clock = DDL_TIME_RE.match(clause, match.end())
-                action = DDL_BEFORE_ACTION_RE.match(clause, clock.end() if clock else match.end())
+                after = clock.end() if clock else match.end()
+                if (re.search(r"选课(?:将于|将在)?\s*$", clause[:match.start()])
+                        and re.match(r"\s*(?:正式)?(?:开启|开始)", clause[after:])):
+                    add("course-start", match, clock)
+                action = DDL_BEFORE_ACTION_RE.match(clause, after)
                 if action:
-                    kind = "course-end" if action["action"] in ("选课", "退课", "评教") else "registration"
+                    if action["action"] in ("选课", "退课", "评教"):
+                        kind = "course-end"
+                    elif action["action"] in ("反映", "反馈", "提出异议", "申诉", "复核", "核对", "确认"):
+                        kind = "feedback"
+                    else:
+                        kind = "registration"
                     add(kind, match, clock)
             anchors = list(DDL_ACTION_RE.finditer(clause))
             for index, anchor in enumerate(anchors):
@@ -503,9 +563,11 @@ def _source_deadlines(item, now: datetime | None) -> list[tuple[str, date, str]]
                     continue
                 clock = DDL_TIME_RE.match(tail, start.end())
                 after = clock.end() if clock else start.end()
+                if re.match(r"\s*(?:或|、)", tail[after:]):
+                    continue
                 separator = DDL_RANGE_RE.match(tail, after)
                 finish = DDL_DATE_RE.match(tail, separator.end()) if separator else None
-                is_end = bool(re.search(r"截止|截至|结束", anchor[0]))
+                is_end = bool(re.search(r"截止|截至|结束", anchor[0]) or tail[:start.start()].strip().endswith(("至", "到")))
                 kind = anchor.lastgroup
                 if kind == "course":
                     if not is_end:
@@ -513,13 +575,25 @@ def _source_deadlines(item, now: datetime | None) -> list[tuple[str, date, str]]
                     if finish or is_end:
                         selected = finish or start
                         add("course-end", selected, DDL_TIME_RE.match(tail, selected.end()))
-                elif kind == "registration" and not is_end and not finish:
-                    continue  # Only one date under “报名时间” does not say when registration closes.
+                elif kind in ("registration", "publicity", "feedback") and not is_end and not finish:
+                    continue  # 公示起日或单独的报名时间不能当作截止日。
                 else:
-                    selected = finish if finish and (is_end or kind == "registration") else start
+                    selected = finish if finish and kind != "exam" else start
                     add(kind, selected, DDL_TIME_RE.match(tail, selected.end()))
     timed = {(kind, due) for kind, due, display in results if deadline_clock(display)}
     return [entry for entry in results if (entry[0], entry[1]) not in timed or deadline_clock(entry[2])]
+
+
+def publication_evidence(items, now: datetime) -> dict:
+    """只保存附件清单和行动日期的指纹，不在历史中复制正文。"""
+    result = {}
+    for item in items:
+        attachments = sorted((a.get("name") or "", a.get("url") or "") for a in item.attachments)
+        dates = sorted((kind, due.isoformat(), display) for kind, due, display in _source_deadlines(item, now))
+        if attachments or dates:
+            payload = json.dumps([attachments, dates], ensure_ascii=False)
+            result.setdefault(item.source_id, {})[item.url] = hashlib.sha256(payload.encode()).hexdigest()
+    return result
 
 
 def _strip_source_links(text: str) -> str:
@@ -529,6 +603,29 @@ def _strip_source_links(text: str) -> str:
 def _extract_validated_deadlines(entries: list, group_map: dict, sources: dict, now: datetime | None) -> list[dict]:
     result = {}
     evidence_by_group = {}
+    # 模型未提议该组时，只补单义、未过期、可直接从标题/正文/附件复核的行动日期。
+    # 不使用模型摘要、海报识别或截断的 Feed 摘要作为自动补录依据。
+    proposed = {e.get("item_id") for e in entries if isinstance(e, dict) and type(e.get("item_id")) is int}
+    entries = list(entries)
+    if now:
+        for gid, rows in group_map.items():
+            if gid in proposed:
+                continue
+            candidates = {}
+            for row in rows:
+                if not row.url:
+                    continue
+                evidence = _source_deadlines(row, now, include_excerpt=False)
+                for kind, due, display in evidence:
+                    if due < now.date() or deadline_expired(due.isoformat(), display, now):
+                        continue
+                    candidates.setdefault((kind, due, display), (row, evidence))
+            if len(candidates) == 1:
+                (kind, due, _), (row, evidence) = next(iter(candidates.items()))
+                evidence_by_group[gid] = [(row, evidence)]
+                label = {"deadline": "截止", "publicity": "公示截止", "feedback": "反馈截止", "course-start": "选课开启",
+                         "course-end": "选课结束", "registration": "办理截止", "exam": "考试时间"}[kind]
+                entries.append({"item_id": gid, "title": f"{label} · {row.title}", "due_date": due.isoformat()})
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -734,13 +831,23 @@ def filter_and_rank_shuiyuan_topics(topics: list[dict], config: dict) -> list[di
             filtered = [t for t in filtered if not ign_re.search(str(t.get("title") or ""))]
         except re.error:
             logging.warning("shuiyuan_ignore_regex 正则无效，已跳过过滤")
-    if boost_pat and filtered:
+    def priority_pattern(key, pattern):
         try:
-            boost_re = re.compile(boost_pat, re.IGNORECASE)
-            filtered.sort(key=lambda t: not bool(boost_re.search(str(t.get("title") or ""))))
+            return re.compile(pattern, re.IGNORECASE) if pattern else None
         except re.error:
-            logging.warning("shuiyuan_boost_regex 正则无效，已跳过加权")
-    return filtered
+            logging.warning("%s 正则无效，已跳过加权", key)
+            return None
+
+    boost = priority_pattern("shuiyuan_boost_regex", boost_pat)
+    demote = priority_pattern("shuiyuan_demote_regex", str(config.get("shuiyuan_demote_regex") or "").strip())
+
+    def priority(topic):
+        title = str(topic.get("title") or "")
+        if boost and boost.search(title):
+            return 0
+        return 2 if demote and demote.search(title) else 1
+
+    return sorted(filtered, key=priority)
 
 
 def _is_protected_group(rows: list, sources: dict) -> bool:
@@ -753,7 +860,17 @@ def _is_protected_group(rows: list, sources: dict) -> bool:
         cat = src.get("category", "")
         if _is_pure_recap(item.title, item, src):
             continue
+        title = item.title
+        if GRADUATE_ONLY_RE.search(title) and "本科生" not in title:
+            continue
+        if ("学院" in title and re.search(r"学生会|团委", title) and re.search(r"招新|推选|选拔|换届", title)
+                and not re.search(r"机动学院|机械与动力工程学院|人文学院", title)):
+            continue
+        if "公示" in title and _has_core_action(item):
+            return True
         if cat == "教务和馆务":
+            if re.search(r"人物故事|人物风采|专访|宣传片|校友故事|风采展示", title) and not ACTION_TITLE_RE.search(title):
+                continue
             return True
         if cat == "人文学院专属":
             # 纯结果公示（不含报名/申请/截止/选课/考试等行动词）交给模型判断，不强行补列
@@ -848,7 +965,7 @@ def _build_system_prompt(slot: str, now: datetime) -> str:
 6. 必看重点（highlights）：提炼 1~3 条最紧急或最重要的事项（选课/考试/临近截止/热门抢票）。
 7. 防遗漏记账要求：每一条输入候选项（idx）要么被收入 academic / activities / humanities（可合并），要么在确认无关后显式写入 dropped_ids，不要无故静默漏掉。
 8. 纯文本字段：所有 summary / title / me_note / shss_note 必须是干净纯文本，严禁使用任何 Markdown 语法（不要 **、##、[]()），也不要在文案里重复写 URL（Python 会自动按 item_ids 精确注入原始链接）。若某条目与机动或人文无专属细则，me_note / shss_note 请直接留空字符串，禁止写“暂未涉及”。
-9. 近期 DDL 抽取（deadlines）：对含明确未来截止日期、考试日期或选课开启日期的重要条目（选课/评教/考试/重要报名截止），提取为 deadlines 列表（item_id 填关联 idx，title 写简短事项名，due_date 严格用 YYYY-MM-DD 格式，due_display 写易读时间如 12/14 13:00）。
+9. 近期 DDL 抽取（deadlines）：仅从刊发通知的标题、正文、附件提取明确的未来截止日期（含公示期结束、异议反馈、重要报名截止）、考试日期或选课开启日期。纯海报日期仅写入 poster_reads。deadlines 列表中 item_id 填关联 idx，title 写简短事项名，due_date 严格用 YYYY-MM-DD 格式，due_display 写易读时间如 12/14 13:00。
 10. 跨班次去重：若输入中包含 recently_reported_titles（过去 48 小时已推送过的官网/公众号通知标题），当本轮某条候选仅是对已推送通知的公众号转发或重复宣传、且未新增机动/人文专属细则或更正截止时间时，请将其放入 dropped_ids；若补充了专属细则或更正了时间，正常保留并在标题或要点注明「补充/更正」。"""
 
 
@@ -875,6 +992,7 @@ def _render_structured_ai_digest(
     published_ocr_out: set[tuple[str, str]] | None = None,
     published_items_out: list | None = None,
     reported: set | None = None,
+    recent_unchanged: set | None = None,
 ) -> tuple[str, list, dict]:
     """由 Python 确定性渲染纯文本并注入原始 URL；强制保护关键条目不被模型误丢，仅对实际输出链接或允许丢弃的条目记账。"""
     required_keys = ("highlights", "academic", "activities", "humanities", "dropped_ids")
@@ -949,12 +1067,20 @@ def _render_structured_ai_digest(
             str((poster_notes or {}).get((r.source_id, r.url), "")).startswith("海报补识：")
             for r in rows
         )
-        if _is_protected_group(rows, sources) or (has_real_poster_fact and gid not in raw_dropped and not is_recap_or_old_pub):
+        repeated = (
+            gid in raw_dropped and not has_real_poster_fact and bool(recent_unchanged)
+            and all((r.source_id, r.url) in recent_unchanged
+                    and not re.search(r"更正|延期|补充|调整|变更", r.title) for r in rows)
+        )
+        if (not repeated and _is_protected_group(rows, sources)) or (
+                has_real_poster_fact and gid not in raw_dropped and not is_recap_or_old_pub):
             primary = rows[0]
             cat = sources[primary.source_id]["category"]
             target_sec = "humanities" if cat == "人文学院专属" else ("academic" if cat == "教务和馆务" else "activities")
             hint = _extract_group_deadline_hint(rows)
-            summary = f"关键信息：{hint}" if hint else (compact(primary.excerpt)[:85] or "系统保护补列，请点击原文核实细节")
+            summary = f"关键信息：{hint}" if hint else (
+                _truncate_sentence(primary.body_text or primary.excerpt) or "系统保护补列，请点击原文核实细节"
+            )
             section_entries[target_sec].append({
                 "item_ids": [gid],
                 "title": primary.title,
@@ -1012,8 +1138,9 @@ def _render_structured_ai_digest(
                     for item_key, note in notes_by_url.get(u, ()):
                         if note.startswith("海报补识："):
                             fact_body = note[len("海报补识："):].strip()
-                            if not _ocr_fact_covered_by_summary(fact_body, summary):
-                                lines.append("   " + note)
+                            delta = _filter_uncovered_ocr_fact(fact_body, summary)
+                            if delta:
+                                lines.append("   海报补识：" + delta)
                             if published_ocr_out is not None:
                                 published_ocr_out.add(item_key)
                         else:
@@ -1059,7 +1186,8 @@ def _render_structured_ai_digest(
                 _append_sogou_lead(lines, sogou_refs, idx, lead, note)
             lines.append("")
 
-    extracted_deadlines = _extract_validated_deadlines(parsed.get("deadlines") or [], group_map, sources, now)
+    published = {gid: group_map[gid] for gid in sorted(published_group_ids)}
+    extracted_deadlines = _extract_validated_deadlines(parsed.get("deadlines") or [], published, sources, now)
 
     accounted = published_group_ids | dropped_group_ids
     included_items = [item for gid in sorted(accounted) for item in group_map[gid]]
@@ -1486,6 +1614,7 @@ def build_gemini_digest(
     pending: set | None = None,
     deadline: float | None = None,
     recent_titles: list[dict] | None = None,
+    recent_unchanged: set | None = None,
     ocr_attempted_out: list | None = None,
     ocr_dismissed_out: list | None = None,
     published_items_out: list | None = None,
@@ -1691,7 +1820,7 @@ def build_gemini_digest(
         rendered_text, included_items, meta_seen = _render_structured_ai_digest(
             parsed, group_map, sources, shuiyuan_topics, sogou_leads, shuiyuan_allowed_ai,
             poster_notes, now=now, published_ocr_out=published_ocr,
-            published_items_out=published_items_local, reported=reported,
+            published_items_out=published_items_local, reported=reported, recent_unchanged=recent_unchanged,
         )
         if not rendered_text:
             raise ValueError("AI 渲染结果为空")
@@ -1799,8 +1928,8 @@ def _render_local_fallback(
             hint = _extract_group_deadline_hint(rows)
             if hint:
                 lines.append(f"   关键信息：{hint}")
-            elif not item.body_text and item.excerpt:
-                lines.append(f"   摘要：{compact(item.excerpt[:85])}")
+            elif item.body_text or item.excerpt:
+                lines.append(f"   摘要：{_truncate_sentence(item.body_text or item.excerpt)}")
             for row in rows:
                 lines.append(f"   {sources[row.source_id]['name']}：{row.url}")
         if not section:
@@ -1869,16 +1998,19 @@ def render(
                 pending.add((r.source_id, r.url))
     allowed_sources = set(sources.keys())
     recent_titles = []
+    recent_unchanged = set()
+    hours = int(config.get("cross_slot_dedupe_hours", 48))
     if ai_ready and hasattr(state, "recent_reported_titles"):
-        recent_titles = state.recent_reported_titles(
-            now, allowed_sources=allowed_sources, hours=int(config.get("cross_slot_dedupe_hours", 48))
-        )
+        recent_titles = state.recent_reported_titles(now, allowed_sources=allowed_sources, hours=hours)
+    if ai_ready and hasattr(state, "recent_published_keys"):
+        evidence = publication_evidence((r for rows, _ in groups for r in rows), now)
+        recent_unchanged = state.recent_published_keys(now, hours=hours, evidence=evidence)
     ai_published_items: list = []
     if use_model:
         ai_body, ai_included, ai_meta, ocr_done, ocr_pending, model_status = build_gemini_digest(
             groups, config, now, slot, shuiyuan_topics, sogou_leads,
             reported=reported, pending=pending, deadline=deadline,
-            recent_titles=recent_titles, ocr_attempted_out=ocr_attempted_out,
+            recent_titles=recent_titles, recent_unchanged=recent_unchanged, ocr_attempted_out=ocr_attempted_out,
             ocr_dismissed_out=ocr_dismissed_out, published_items_out=ai_published_items,
             ai_diag_out=ai_diag_out,
         )

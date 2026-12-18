@@ -248,8 +248,9 @@ class ReportRecoveryTests(unittest.TestCase):
         dated = replace(self.poster, url="https://example.org/real", body_text="报名截止 2026年12月6日 17:00")
         self.state.record("act", NOW, "ok", "", [dated])
         self.generate.return_value.text = json.dumps({
-            "highlights": [], "academic": [], "activities": [], "humanities": [],
-            "dropped_ids": [1, 2], "poster_reads": [],
+            "highlights": [], "academic": [], "humanities": [],
+            "activities": [{"title": "讲座", "item_ids": [1], "summary": "报名通知"}],
+            "dropped_ids": [], "poster_reads": [],
             "deadlines": [
                 {"item_id": 1, "title": "今日截止 https://evil.example/x", "due_date": "2026-12-06", "due_display": "12/06 17:00"},
                 {"item_id": 1, "title": "无依据日期", "due_date": "2026-12-11", "due_display": "12/11"},
