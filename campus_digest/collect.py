@@ -27,6 +27,7 @@ BROWSER_UA = (
 )
 ATTACHMENT_SUFFIXES = {".pdf", ".docx", ".doc", ".xls", ".xlsx", ".zip", ".rar", ".ppt", ".pptx"}
 POSTER_KEYWORDS = re.compile(r"海报|长图|扫码|二维码|报名|一图读懂|预告|抢票|讲座|招募")
+FEED_COVER_ONLY = "仅标题和封面，正文待补抓"
 
 
 DIRECT_PROXIES = {"http": None, "https": None}
@@ -376,7 +377,7 @@ def clean_wechat_html(html: str, base: str = "https://mp.weixin.qq.com") -> tupl
 
 def is_poster_candidate(item: Item, text_threshold: int = 150) -> bool:
     """判断是否属于“海报党”条目（纯文本过短或疑似纯图活动海报）。"""
-    if not item.images:
+    if not item.images or item.detail_status == FEED_COVER_ONLY:
         return False
     plain = re.sub(r"\s+", "", item.body_text or item.excerpt or "")
     if len(plain) < max(text_threshold, 220):
@@ -490,6 +491,10 @@ def collect_feed(source: dict, now: datetime) -> tuple[list[Item], str, str]:
             status_note = "仅本地预览链，请查原文"
         elif body:
             status_note = "Feed 提供正文"
+        elif (feed.feed.get("generator") == "Mp-We-Rss" and enclosure_imgs and not summary_imgs
+              and summary_text in ("", title)):
+            # WeRSS 先同步标题和封面，正文及内文图片会由上游稍后补齐。
+            status_note = FEED_COVER_ONLY
         elif images:
             status_note = "疑似海报图"
         else:
@@ -501,7 +506,9 @@ def collect_feed(source: dict, now: datetime) -> tuple[list[Item], str, str]:
         ))
     if not feed.entries:
         return [], "ok", "Feed 可读取，当前 0 条（合法空 Feed）"
-    return items, "ok", f"Feed 可读取，共 {len(items)}/{len(feed.entries)} 条"
+    covers = sum(item.detail_status == FEED_COVER_ONLY for item in items)
+    detail = f"Feed 可读取，共 {len(items)}/{len(feed.entries)} 条"
+    return items, "ok", detail + (f"，仅标题和封面 {covers} 条" if covers else "")
 
 
 def collect_manual(path: Path, source_ids: set[str], now: datetime) -> list[Item]:

@@ -46,11 +46,22 @@ class DigestQuality(TestCase):
                 self.assertEqual(row.url in render_one(row)[0], protect)
 
     def test_stories_cannot_use_generic_body_words_to_bypass_recap(self):
-        for title in ("活动回顾｜交流会", "成长实录", "强基学子说", "人物专访", "榜样说"):
+        for title in ("活动回顾｜交流会", "成长实录", "强基学子说", "人物专访", "榜样说", "职业发展讲座顺利举办"):
             row = replace(BASE, title=title, body_text="选课 报名 截至目前 申请")
             self.assertTrue(report._is_pure_recap(title, row, CORE), title)
         row = replace(BASE, title="活动回顾与下期报名通知")
         self.assertFalse(report._is_pure_recap(row.title, row, CORE))
+        self.assertFalse(report._is_pure_recap("首期讲座顺利举办，下期报名开启"))
+
+    def test_mixed_highlight_cannot_claim_an_unconfirmed_signup(self):
+        cover = replace(BASE, title="志愿服务招募", detail_status="仅标题和封面，正文待补抓")
+        complete = replace(BASE, title="读书会", url=BASE.url + "/2", body_text="地点为主馆")
+        model = dict(EMPTY, dropped_ids=[], highlights=[dict(item_ids=[1, 2], summary="志愿服务报名已开放，读书会在主馆")],
+                     activities=[dict(item_ids=[1], title="志愿服务"), dict(item_ids=[2], title="读书会", summary="主馆")])
+        body = report._render_structured_ai_digest(model, {1: [cover], 2: [complete]}, {"x": SOURCE}, [], [], False)[0]
+        self.assertNotIn("报名已开放", body)
+        self.assertIn("主馆", body)
+        self.assertIn(cover.url, body)
 
     def test_statistics_never_supply_deadline_or_action(self):
         for text in ("截至目前", "截至2025—2026学年", "截至本学期", "截至12月20日，学校共举办10场活动"):
@@ -89,6 +100,47 @@ class DigestQuality(TestCase):
             with self.subTest(text=text):
                 self.assertFalse(render_one(replace(BASE, body_text=text), source=CORE)[2]["deadlines"])
         self.assertFalse(report._source_deadlines(replace(BASE, published_at=None, title="选课明日开启"), NOW))
+
+    def test_named_course_rounds_fill_missing_calendar_times_across_new_year(self):
+        row = replace(BASE, title="春季学期选课通知", published_at="2026-12-15", body_text=(
+            "海选\n：12月16日（第14周周三）13:00—12月21日（第15周周一）09:00；\n"
+            "抢选：\n12\n月\n28\n日（第16周周一）20:45-1月4日（第17周周一）17:00。"))
+        for proposed in ([], [dict(item_id=1, title="海选截止", due_date="2026-12-21", due_display="15:30")]):
+            result = render_one(row, model=dict(EMPTY, deadlines=proposed), source=CORE)[2]["deadlines"]
+            self.assertEqual(sorted((d["due_date"], d["due_display"]) for d in result), [
+                ("2026-12-21", "12/21 09:00"), ("2026-12-28", "12/28 20:45"), ("2027-01-04", "01/04 17:00")])
+            self.assertEqual(len({d["deadline_key"] for d in result}), 3)
+            self.assertTrue(all("海选" in d["title"] or "抢选" in d["title"] for d in result))
+
+    def test_evaluation_range_ends_at_its_own_time(self):
+        row = replace(BASE, title="本科课程评教通知", body_text="二、评教时间\n2026年12月9日10:00-2026年12月31日11:00")
+        result = render_one(row, source=CORE)[2]["deadlines"]
+        self.assertEqual([d["due_display"] for d in result], ["12/31 11:00"])
+        self.assertNotIn("选课结束", result[0]["title"])
+
+    def test_course_recommendation_does_not_duplicate_schoolwide_calendar(self):
+        row = replace(BASE, title="公选课《课程体验》", body_text=(
+            "选课时间\n海选阶段\n：12月16日13:00 — 12月21日09:00\n"
+            "抢选阶段\n：12月28日20:45 — 1月4日17:00"))
+        school = replace(row, source_id="jwc", url=BASE.url + "/school", title="春季选课通知",
+                         body_text=row.body_text.replace("阶段", ""))
+        sources = {"x": SOURCE, "jwc": dict(CORE, id="jwc", name="教务处")}
+        extract = report._extract_validated_deadlines
+        self.assertEqual(len(extract([], {1: [row]}, sources, NOW)), 3)
+        model = [dict(item_id=1, title="公选课海选结束", due_date="2026-12-21")]
+        result = extract(model, {1: [row], 2: [school]}, sources, NOW)
+        self.assertEqual([r["url"] for r in result], [school.url] * 3)
+
+    def test_no_course_reminders_for_talent_show_or_ambiguous_windows(self):
+        for title, text in [
+            ("歌手大赛", "海选：12月18日10:00-12月19日13:00"),
+            ("选课提醒", "海选：12月18日10:00-12月19日13:00。海选：12月20日10:00-12月21日13:00"),
+            ("选课提醒", "抢选：12月25日10:00-12月19日13:00"),
+            ("选课提醒", "抢选：12月25日10:00-待定"),
+            ("选课提醒", "海选：12月18日13:00-12月21日25:00"),
+        ]:
+            with self.subTest(text=text):
+                self.assertFalse(render_one(replace(BASE, title=title, body_text=text), source=CORE)[2]["deadlines"])
 
     def test_attachment_evidence_uses_the_right_url_and_time(self):
         other = replace(BASE, url=BASE.url + "/2", attachments=[{"name": "申请表", "text": "申请截止12月19日17:00"}])
@@ -134,6 +186,21 @@ class DigestQuality(TestCase):
         self.assertEqual(report._sanitize_model_text(text), "微信公众号为VEX，参见细则.pdf。")
         self.assertEqual(report._sanitize_model_text("请以官方网站为准，切勿访问仿冒网站。"), "请以官方网站为准，切勿访问仿冒网站。")
         self.assertEqual(report._sanitize_model_text("官方网址：https://example.org。"), "")
+
+    def test_email_requires_evidence_in_the_cited_notice(self):
+        address = "help.team+ug@sjtu.edu.cn"
+        row = replace(BASE, body_text=f"反馈邮箱：\n{address}\n。")
+        other = replace(BASE, url=BASE.url + "/2", body_text="学院邮箱：other@example.org")
+        model = dict(EMPTY, dropped_ids=[2],
+                     highlights=[dict(item_ids=[1], summary=f"可发邮件至{address}。")],
+                     academic=[dict(item_ids=[1], title="公示", summary=f"有疑问请联系{address}或致电123。",
+                                    me_note="另询other@example.org", shss_note="反馈至fake@unverified.org")])
+        body = report._render_structured_ai_digest(model, {1: [row], 2: [other]}, {"x": SOURCE}, [], [], False)[0]
+        self.assertIn(f"可发邮件至{address}。", body)
+        self.assertIn(f"联系{address}或致电123。", body)
+        self.assertNotIn("other@", body)
+        self.assertNotIn("fake@", body)
+        self.assertNotIn("unverified.org", body)
 
     def test_explicit_drop_is_required_to_suppress_and_ocr_still_wins(self):
         row = replace(BASE, title="选课通知", body_text="补齐内容")

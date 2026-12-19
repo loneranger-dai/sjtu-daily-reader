@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from .collect import download_poster_images, is_poster_candidate, read_date
+from .collect import FEED_COVER_ONLY, download_poster_images, is_poster_candidate, read_date
 from .types import deadline_clock, deadline_expired
 
 
@@ -306,7 +306,7 @@ def _extract_group_deadline_hint(rows: list) -> str:
 
 
 EXPLICIT_RECAP_RE = re.compile(
-    r"活动回顾|回顾[｜|]|学子说|成长实录|人物专访|榜样说|团日风采|赛后总结|喜报|光荣榜|顺利举行|圆满落幕"
+    r"活动回顾|回顾[｜|]|学子说|成长实录|人物专访|榜样说|团日风采|赛后总结|喜报|光荣榜|顺利举[行办]|圆满落幕"
 )
 NEWS_RECAP_RE = re.compile(
     EXPLICIT_RECAP_RE.pattern + r"|圆满闭幕|成功举办|顺利召开|圆满结束|调研交流|来我馆"
@@ -328,7 +328,9 @@ VACUOUS_CLAUSE_RE = re.compile(
 )
 URL_CHAR = r"""[^\s，。；、！？：（）()《》「」【】\[\]"'<>“”‘’]"""
 EMBEDDED_URL_RE = re.compile(
-    rf"(?:https?://|www\.){URL_CHAR}+"
+    r"(?P<email>(?<![A-Za-z0-9._%+@/-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+"
+    r"(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}(?![A-Za-z0-9_@/?#-]|\.[A-Za-z0-9]))"
+    rf"|(?:https?://|www\.){URL_CHAR}+"
     rf"|(?<![A-Za-z0-9_.-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{{2,24}}"
     rf"(?::\d+)?(?:[/?#]{URL_CHAR}*)?",
     re.IGNORECASE,
@@ -339,12 +341,13 @@ BENIGN_FILE_EXTS = {
 }
 DDL_ACTION_RE = re.compile(
     rf"(?P<registration>(?:报名|申请|提交|预约|登记)(?:的)?(?:截止(?:日期|时间)?|{UNTIL})|(?:报名|申请|预约)(?:时间|日期))"
-    r"|(?P<course>(?:选课|试选|退课|评教)(?:开启|开始|截止|结束|时间|日期))"
+    r"|(?P<course>(?:选课|试选|退课|评教)(?:开启|开始|截止|结束|时间|日期)|(?:海选|抢选)(?:阶段)?(?=\s*[：:]))"
     r"|(?P<exam>(?:考试|补考|缓考|笔试|面试)(?:时间|日期|安排|开始))"
     r"|(?P<publicity>公示(?:期|时间)?(?:截止(?:日期|时间)?)?)"
     rf"|(?P<feedback>(?:提出异议|异议|反映|反馈|申诉|复核)(?:受理)?(?:截止(?:日期|时间)?|{UNTIL}|时间|期限))"
     rf"|(?P<deadline>截止(?:日期|时间)?|{UNTIL})"
 )
+COURSE_PHASE_RE = re.compile(r"course-(海选|抢选|评教)-(start|end)")
 DDL_DATE_RE = re.compile(
     r"(?<!\d)(?:(?P<year>\d{4})\s*[-./年]\s*)?"
     r"(?P<month>\d{1,2})\s*[-./月]\s*(?P<day>\d{1,2})(?!\d)[日号]?"
@@ -431,9 +434,20 @@ def _is_pure_recap(title: str, item=None, source: dict | None = None) -> bool:
     return True
 
 
-def _strip_embedded_urls(text: str) -> str:
+def _source_emails(rows) -> set[str]:
+    addresses = set()
+    for row in rows:
+        for text in (row.title, row.body_text, row.excerpt, *(a.get("text") for a in row.attachments)):
+            if text and "@" in text:
+                addresses.update(m["email"] for m in EMBEDDED_URL_RE.finditer(text) if m["email"])
+    return addresses
+
+
+def _strip_embedded_urls(text: str, verified_emails=()) -> str:
     def _drop_if_url(match: re.Match) -> str:
         token = match.group(0)
+        if match["email"]:
+            return token if token in verified_emails else "原文所列邮箱"
         low = token.lower()
         if low.startswith(("http://", "https://", "www.")):
             return ""
@@ -446,7 +460,7 @@ def _strip_embedded_urls(text: str) -> str:
     return compact(EMBEDDED_URL_RE.sub(_drop_if_url, text or ""))
 
 
-def _sanitize_model_text(text: str) -> str:
+def _sanitize_model_text(text: str, verified_emails=()) -> str:
     """清洗模型自由文本：去除 Markdown 与模型自行生成的 URL（裸链、Markdown 链、尖括号链、伪造域名），保留可信纯文本。"""
     raw = str(text or "")
     if not raw:
@@ -470,7 +484,7 @@ def _sanitize_model_text(text: str) -> str:
                  _unwrap_model_link, raw, flags=re.IGNORECASE)
     raw = re.sub(r"<" + link_start + r"[^>\s]*>", "", raw, flags=re.IGNORECASE)
     cleaned = sanitize_plain_text(raw)
-    cleaned = _strip_embedded_urls(cleaned)
+    cleaned = _strip_embedded_urls(cleaned, verified_emails)
     cleaned = re.sub(
         r"(?:^|(?<=[，,。；;]))\s*(?:赛事发布网站|官方网站|官方网址|中文论坛|网站|论坛|网址|链接)"
         r"\s*(?:为|是)?\s*[：:]?\s*(?=[，,。；;]|$)", "", cleaned,
@@ -508,6 +522,7 @@ def _source_date(match: re.Match, published: date | None, reference: date) -> da
 
 def _join_date_nodes(text: str) -> str:
     # HTML 日期各部分可能是独立文本节点，保留非日期段落的边界。
+    text = re.sub(r"((?:海选|抢选)(?:阶段)?|评教时间)\s*\n\s*(?=[：:\d])", r"\1", text)
     return re.sub(r"(?<=[：:\d年月日）第\-自至到起])\s*\n\s*(?=[\d年月日（周起至到])", "", text)
 
 
@@ -570,6 +585,22 @@ def _source_deadlines(item, now: datetime | None, *, include_excerpt=True) -> li
                 is_end = bool(re.search(r"截止|截至|结束", anchor[0]) or tail[:start.start()].strip().endswith(("至", "到")))
                 kind = anchor.lastgroup
                 if kind == "course":
+                    if anchor[0].startswith(("海选", "抢选", "评教时间")):
+                        if anchor[0] != "评教时间" and "选课" not in item.title and "选课" not in text:
+                            continue
+                        # 只认有完整起止时间的具名轮次，避免把文艺比赛海选或暂定日期当作选课。
+                        end_clock = DDL_TIME_RE.match(tail, finish.end()) if finish else None
+                        if not (clock and end_clock) or re.match(r"\s*(?:或|、)", tail[end_clock.end():]):
+                            continue
+                        if any(int(c[1]) > 23 or int(c[2] or c[3] or 0) > 59 for c in (clock, end_clock)):
+                            continue
+                        first, last = (_source_date(m, published, reference) for m in (start, finish))
+                        if not first or not last or first >= last or "暂定" in clause:
+                            continue
+                        phase = anchor[0][:2]
+                        add(f"course-{phase}-start", start, clock)
+                        add(f"course-{phase}-end", finish, end_clock)
+                        continue
                     if not is_end:
                         add("course-start", start, clock)
                     if finish or is_end:
@@ -581,7 +612,10 @@ def _source_deadlines(item, now: datetime | None, *, include_excerpt=True) -> li
                     selected = finish if finish and kind != "exam" else start
                     add(kind, selected, DDL_TIME_RE.match(tail, selected.end()))
     timed = {(kind, due) for kind, due, display in results if deadline_clock(display)}
-    return [entry for entry in results if (entry[0], entry[1]) not in timed or deadline_clock(entry[2])]
+    phase_starts = {due for kind, due, _ in results if kind == "course-海选-start"}
+    return [(kind, due, display) for kind, due, display in results
+            if ((kind, due) not in timed or deadline_clock(display))
+            and not (kind == "course-start" and due in phase_starts)]
 
 
 def publication_evidence(items, now: datetime) -> dict:
@@ -603,29 +637,64 @@ def _strip_source_links(text: str) -> str:
 def _extract_validated_deadlines(entries: list, group_map: dict, sources: dict, now: datetime | None) -> list[dict]:
     result = {}
     evidence_by_group = {}
+
+    def record(row, kind, occurrence, title, due_text, display):
+        seed = json.dumps([row.source_id, row.url, kind, occurrence], ensure_ascii=False)
+        key = "ddl:v2:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
+        result.setdefault(key, {
+            "deadline_key": key,
+            "title": title[:60],
+            "due_date": due_text,
+            "due_display": display,
+            "url": row.url,
+            "source_name": sources.get(row.source_id, {}).get("name", row.source_id),
+        })
+
     # 模型未提议该组时，只补单义、未过期、可直接从标题/正文/附件复核的行动日期。
     # 不使用模型摘要、海报识别或截断的 Feed 摘要作为自动补录依据。
     proposed = {e.get("item_id") for e in entries if isinstance(e, dict) and type(e.get("item_id")) is int}
     entries = list(entries)
+    phase_events = {}
     if now:
         for gid, rows in group_map.items():
-            if gid in proposed:
-                continue
             candidates = {}
+            phases = {}
             for row in rows:
                 if not row.url:
                     continue
                 evidence = _source_deadlines(row, now, include_excerpt=False)
                 for kind, due, display in evidence:
+                    phase = COURSE_PHASE_RE.fullmatch(kind)
+                    if phase:
+                        options = phases.setdefault(phase[1], {}).setdefault(phase[2], {})
+                        if (due, display) not in options or row.source_id == "jwc":
+                            options[due, display] = row
+                        continue
                     if due < now.date() or deadline_expired(due.isoformat(), display, now):
                         continue
                     candidates.setdefault((kind, due, display), (row, evidence))
-            if len(candidates) == 1:
+            # 模型只列出一轮时，也保留其余有明确时间的轮次。同一轮出现两组时间则不猜。
+            for name, edges in phases.items():
+                if any(len(edges.get(edge, {})) != 1 for edge in ("start", "end")):
+                    continue
+                for edge, options in edges.items():
+                    (due, display), row = next(iter(options.items()))
+                    if due < now.date() or deadline_expired(due.isoformat(), display, now):
+                        continue
+                    event = (name, edge, due, display)
+                    if event not in phase_events or row.source_id == "jwc":
+                        phase_events[event] = row
+            if gid not in proposed and not phases and len(candidates) == 1:
                 (kind, due, _), (row, evidence) = next(iter(candidates.items()))
                 evidence_by_group[gid] = [(row, evidence)]
                 label = {"deadline": "截止", "publicity": "公示截止", "feedback": "反馈截止", "course-start": "选课开启",
                          "course-end": "选课结束", "registration": "办理截止", "exam": "考试时间"}[kind]
                 entries.append({"item_id": gid, "title": f"{label} · {row.title}", "due_date": due.isoformat()})
+    for (name, edge, due, display), row in phase_events.items():
+        label = name + ("开启" if edge == "start" else "结束")
+        course = re.search(r"《[^》]+》", row.title)
+        title = f"{label} · {course[0] if course else row.title}"
+        record(row, f"course-{name}-{edge}", 1, _sanitize_model_text(title), due.isoformat(), display)
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -656,16 +725,9 @@ def _extract_validated_deadlines(entries: list, group_map: dict, sources: dict, 
                 if len(matches) != 1:
                     continue
             kind, occurrence, display = matches[0]
-            seed = json.dumps([row.source_id, row.url, kind, occurrence], ensure_ascii=False)
-            key = "ddl:v2:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
-            result.setdefault(key, {
-                "deadline_key": key,
-                "title": title[:60],
-                "due_date": due_text,
-                "due_display": display,
-                "url": row.url,
-                "source_name": sources.get(row.source_id, {}).get("name", row.source_id),
-            })
+            if now and COURSE_PHASE_RE.fullmatch(kind):
+                break  # 具名轮次已按原文统一核验，模型不得重新引入冲突或重复项。
+            record(row, kind, occurrence, title, due_text, display)
             break
     return list(result.values())
 
@@ -1031,6 +1093,7 @@ def _render_structured_ai_digest(
                 published_group_ids.add(gid)
         return result
 
+    cover_only = {gid for gid, rows in group_map.items() if all(r.detail_status == FEED_COVER_ONLY for r in rows)}
     section_entries: dict[str, list[dict]] = {}
     for key in ("academic", "activities", "humanities"):
         kept_entries = []
@@ -1094,17 +1157,38 @@ def _render_structured_ai_digest(
             if not title_only and not already_reported:
                 dropped_group_ids.add(gid)
 
-    valid_highlights = [h for h in (parsed.get("highlights") or []) if isinstance(h, dict) and h.get("summary")
-                        and any(type(gid) is int and gid in referenced_in_sections for gid in h.get("item_ids") or [])]
+    # 只有封面时保留原题和链接，不能据此判断报名是否仍开放。
+    for key, entries in section_entries.items():
+        safe_entries = []
+        for entry in entries:
+            if all(gid in cover_only for gid in entry["item_ids"]):
+                safe_entries.extend({"item_ids": [gid], "title": group_map[gid][0].title, "summary": FEED_COVER_ONLY}
+                                    for gid in entry["item_ids"])
+            else:
+                safe_entries.append(entry)
+        section_entries[key] = safe_entries
+
+    valid_highlights = []
+    for h in parsed.get("highlights") or []:
+        if not isinstance(h, dict) or not h.get("summary"):
+            continue
+        ids = [gid for gid in h.get("item_ids") or [] if type(gid) is int]
+        if not ids or cover_only.intersection(ids) or not referenced_in_sections.intersection(ids):
+            continue
+        ids = [gid for gid in ids if gid in referenced_in_sections]
+        urls = urls_for_ids(ids, mark_published=False)[:2]
+        cited = {url for _, url in urls}
+        emails = _source_emails(r for gid in ids for r in group_map[gid] if r.url in cited)
+        summary = _sanitize_model_text(str(h["summary"]), emails)
+        if summary:
+            valid_highlights.append((summary, urls))
+        if len(valid_highlights) == 3:
+            break
     if valid_highlights:
         lines.append("【⚡ 本轮必看重点】")
-        for idx, h in enumerate(valid_highlights[:3], 1):
-            summary = _sanitize_model_text(str(h.get("summary", "")))
-            urls = urls_for_ids(h.get("item_ids") or [], mark_published=False)
-            if not summary:
-                continue
+        for idx, (summary, urls) in enumerate(valid_highlights, 1):
             lines.append(f"{idx}. {summary}")
-            for _, u in urls[:2]:
+            for _, u in urls:
                 lines.append(f"   原文：{u}")
         lines.append("")
 
@@ -1119,13 +1203,14 @@ def _render_structured_ai_digest(
             lines.append("本轮无新增相关事项。")
         else:
             for idx, entry in enumerate(entries, 1):
-                title = _sanitize_model_text(str(entry.get("title", "")))
+                emails = _source_emails(r for gid in entry["item_ids"] for r in group_map[gid])
+                title = _sanitize_model_text(str(entry.get("title", "")), emails)
                 if not title:
                     first_gid = entry["item_ids"][0]
                     title = sanitize_plain_text(compact(group_map[first_gid][0].title))
-                summary = _sanitize_model_text(str(entry.get("summary", "")))
-                me_note = _sanitize_model_text(_clean_role_note(str(entry.get("me_note") or "")))
-                shss_note = _sanitize_model_text(_clean_role_note(str(entry.get("shss_note") or "")))
+                summary = _sanitize_model_text(str(entry.get("summary", "")), emails)
+                me_note = _sanitize_model_text(_clean_role_note(str(entry.get("me_note") or "")), emails)
+                shss_note = _sanitize_model_text(_clean_role_note(str(entry.get("shss_note") or "")), emails)
                 urls = urls_for_ids(entry.get("item_ids") or [], mark_published=True)
                 lines.append(f"{idx}. {title}")
                 if summary:
@@ -1804,7 +1889,7 @@ def build_gemini_digest(
             row = sent_posters.get(read["poster_id"])
             details = read.get("details")
             if row and isinstance(details, str):
-                detail = _sanitize_model_text(compact(details))
+                detail = _sanitize_model_text(compact(details), _source_emails([row]))
                 if detail and not re.fullmatch(r"(?:详情|具体信息)?(?:请|详)?见(?:原文|海报|图片)[。！!]?|(?:未能|无法|未)识别.*|未知|待补识", detail):
                     key_pair = (row.source_id, row.url)
                     previous = facts.get(key_pair, "")
@@ -2067,13 +2152,26 @@ def render(
     lines.extend(["", "【📊 来源覆盖与运行状态】"])
     for key, label in (("websites", "官网静态抓取"), ("wechat", "核心公众号 Feed")):
         history = [(source, state.latest_run(source["id"])) for source in config[key]]
+        if not history:
+            continue
         total = sum(run is not None and run["status"] == "ok" for _, run in history)
+        if key == "websites" and all(run and run["status"] in ("failed", "deferred") for _, run in history):
+            last = [state.last_success(s["id"]) for s, _ in history]
+            stamp = ""
+            if all(last):
+                stamp = f"（上次成功 {min(last):%m-%d %H:%M}"
+                if max(last) != min(last):
+                    stamp += f" 至 {max(last):%m-%d %H:%M}"
+                stamp += "）"
+            lines.append(f"⚠️ 官网新增未核实，0/{len(history)} 站可用，官网内容来自缓存{stamp}。")
+            continue
         issues = []
         for status, name in (("failed", "异常"), ("partial", "部分完成"), ("deferred", "已延后"), ("missing", "未配置")):
             names = [s["name"] for s, run in history if run and run["status"] == status]
             if names:
                 issues.append(f"{name}：{'、'.join(names)}")
-        lines.append(f"• {label}：正常 {total}/{len(history)}" + (f"（{'；'.join(issues)}）" if issues else ""))
+        metric = "可读" if key == "wechat" else "正常"
+        lines.append(f"• {label}：{metric} {total}/{len(history)}" + (f"（{'；'.join(issues)}）" if issues else ""))
     if slot == "evening":
         sy_text = shuiyuan_status or "未运行"
         lines.append(f"• 水源今日爆贴：{sy_text}")
@@ -2081,6 +2179,6 @@ def render(
         if sogou_status:
             lines.append(f"• 搜狗 24h 泛扫：{sogou_status}")
     else:
-        lines.append("• 午班模式：仅拉取公众号与官网上午新增，水源与泛扫留待 20:30 晚班。")
+        lines.append("• 午班覆盖公众号和官网，水源留待晚班。")
 
     return title, sanitize_plain_text("\n".join(lines)) + "\n", included, meta_seen, poster_pending, ocr_done

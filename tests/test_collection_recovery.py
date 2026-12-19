@@ -178,6 +178,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(fetch.call_count, 2)
         self.assertIsNotNone(self.state.get_cached_item("s", ROOT+"a1"))
 
+    def test_network_recovers_after_feeds_before_the_report_is_built(self):
+        from types import SimpleNamespace
+
+        config = dict(CONFIG, websites=[dict(SOURCE, category="教务和馆务")], wechat=[],
+                      gemini_enabled=False, publish_enabled=False)
+        args = SimpleNamespace(once=False, report_only=False, dry_run=True)
+        latest, _ = page(1, more=False)
+        older, _ = page(2, date="2026-11-01", more=False)
+        with tempfile.TemporaryDirectory() as folder, patch.object(digest, "ROOT", Path(folder)), \
+                patch("digest.fetch", side_effect=[requests.ConnectionError(), requests.ConnectionError(),
+                                                 (latest + older, ROOT)]), patch("digest.read_detail", side_effect=detail):
+            digest.run_slot(args, config, NOW, self.state, "noon", "slot")
+            text = (Path(folder) / "out" / "slot.preview.txt").read_text(encoding="utf-8")
+        self.assertIn(ROOT + "a1", text)
+        self.assertIsNone(self.state.page_checkpoint("s"))
+        self.assertEqual(self.state.latest_run("s")["status"], "ok")
+
+    def test_total_outage_marks_cached_report_and_last_success(self):
+        from campus_digest.report import render
+
+        cfg = dict(CONFIG, websites=[dict(SOURCE, category="教务和馆务")], wechat=[])
+        notice = Item("s", ROOT+"a1", "校内通知", None, NOW.isoformat(), body_text="内容")
+        self.state.record("s", NOW - timedelta(days=1), "ok", "", [notice])
+        self.state.record("s", NOW, "failed", "连接失败", [])
+        text = render(self.state, cfg, NOW, use_model=False, slot="noon")[1]
+        self.assertIn("12-05 12:00", text)
+        self.assertIn("官网新增未核实", text)
+        self.assertNotIn("正常 0/", text)
+        self.assertIn(notice.url, text)
+
     def test_deferred_revision_with_cached_body_still_needs_recheck(self):
         cached = Item("s", ROOT+"a1", "n", "2026-11-20", NOW.isoformat(),
                       body_text="旧正文", detail_status="正文未核实，使用缓存正文")
@@ -188,6 +218,37 @@ class RecoveryTests(unittest.TestCase):
         self.state.record("s", NOW, "ok", "", [row], auto_urls={row.url})
         self.state.record("s", NOW, "ok", "", [replace(row, body_text="", detail_status="仅摘要")], auto_urls={row.url})
         self.assertEqual(self.state.get_cached_item("s", row.url).body_text, "正文")
+
+    def test_werss_cover_alone_cannot_claim_signup_or_erase_a_complete_notice(self):
+        from campus_digest.report import _render_structured_ai_digest
+
+        feed = """<rss version="2.0"><channel><generator>Mp-We-Rss</generator>
+            <item><title>志愿者招募</title><description>志愿者招募</description>
+            <link>https://mp.weixin.qq.com/s/1</link>
+            <enclosure url="https://example.org/cover.jpg" type="image/jpeg" length="0"/></item>
+            <item><title>讲座报名</title><link>https://mp.weixin.qq.com/s/2</link>
+            <description><![CDATA[<img src="https://example.org/poster.png">]]></description></item>
+            </channel></rss>""".encode()
+        source = dict(SOURCE, feed_env="WX_TEST", category="机会与活动")
+        with patch.dict(os.environ, WX_TEST=ROOT), \
+                patch.object(collect, "fetch_with_meta", return_value=(feed, ROOT, "application/rss+xml; charset=utf-8")):
+            (cover, poster), status, detail_text = collect.collect_feed(source, NOW)
+        self.assertEqual(status, "ok")
+        self.assertFalse(collect.is_poster_candidate(cover))
+        self.assertTrue(collect.is_poster_candidate(poster))
+        self.assertIn("仅标题和封面 1 条", detail_text)
+        entry = dict(item_ids=[1], title="今日开放报名", summary="现在可以报名。")
+        model = dict(highlights=[entry], activities=[entry], academic=[], humanities=[], dropped_ids=[])
+        body = _render_structured_ai_digest(model, {1: [cover]}, {"s": source}, [], [], False, now=NOW)[0]
+        self.assertIn(cover.title, body)
+        self.assertIn(cover.url, body)
+        self.assertIn("正文待补抓", body)
+        self.assertNotIn("报名", body)
+        self.assertNotIn("必看重点", body)
+        full = replace(cover, body_text="报名时间已过", excerpt="已截止", detail_status="Feed 提供正文")
+        self.state.record("s", NOW, "ok", "", [full], auto_urls={full.url})
+        self.state.record("s", NOW + timedelta(hours=1), "ok", "", [cover], auto_urls={full.url})
+        self.assertEqual(self.state.get_cached_item("s", full.url).hash, full.hash)
 
     def test_manual_then_automatic_article_counts_once_for_feed_health(self):
         row = Item("s", ROOT+"manual", "n", None, NOW.isoformat())

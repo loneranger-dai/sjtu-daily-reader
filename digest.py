@@ -483,6 +483,17 @@ def run_slot(args, config: dict, now: datetime, state: State, slot: str, digest_
             sogou_leads = [l for l in raw_sg if not state.is_seen("sogou", f"{l['account']}::{l['title']}")]
             logging.info("搜狗 24h 泛扫 · %s（未报新线索 %d 条）", sogou_status, len(sogou_leads))
 
+        # 合盖唤醒时校园网可能比本机 Feed 晚恢复。全站失败才复查，先取首站，仍离线就停。
+        sites = config["websites"]
+        if sites and Counter(web)["failed"] == len(sites) and deadline - monotonic() >= 15:
+            retry_end = min(deadline, monotonic() + 60)
+            logging.info("%s 官网全部失败，其他来源采集后复查 %s", digest_id, sites[0]["name"])
+            first = collect_websites(state, dict(config, websites=sites[:1]), now,
+                                     deadline=min(retry_end, monotonic() + 10))
+            if first["ok"] or first["partial"]:
+                web = first + collect_websites(state, dict(config, websites=sites[1:]), now, deadline=retry_end)
+                logging.info("%s 官网复查完成，%s", digest_id, web)
+
         degraded = _is_collection_degraded(Counter(web), Counter(feeds), forum_status)
         if degraded:
             logging.warning("%s 采集降级，官网 %s，公众号 %s，水源 %s", digest_id, web, feeds, forum_status)

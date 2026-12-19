@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from .types import Item, deadline_expired
-from .collect import is_poster_candidate
+from .collect import FEED_COVER_ONLY, is_poster_candidate
 from .report import publication_evidence
 from .delivery import URL_TOKEN_PATTERN, _map_items_to_chunks, _map_meta_to_chunks, _sogou_refs
 
@@ -314,6 +314,9 @@ class State:
                     old = Item(**json.loads(previous["article"]))
                     item.fetched_at = old.fetched_at
                     item.published_at = item.published_at or old.published_at
+                    if (item.detail_status == FEED_COVER_ONLY and old.body_text
+                            and (item.title, item.published_at) == (old.title, old.published_at)):
+                        item = old
                     incomplete = auto_urls is not None or item.detail_status.startswith(
                         ("正文未核实", "正文区域未匹配", "正文受限"))
                     if (old.body_text or old.images) and not item.body_text and not item.images and incomplete:
